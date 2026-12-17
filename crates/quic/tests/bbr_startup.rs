@@ -1942,9 +1942,12 @@ fn path_validation_and_migration_protect_app_limited_and_records() {
     client_ep_cfg.cid_generator(|| Box::new(ZeroCid));
     let server_obs2 = Arc::new(Mutex::new(Observations::default()));
     let mut server_transport2 = TransportConfig::default();
+    // Keep random optimistic-ACK PN skips in 0..64 from pushing srv_mig_pkts across
+    // PACKET_THRESHOLD (3) and discarding old_path_pkt before old_acks arrives.
     server_transport2
         .max_idle_timeout(None)
         .mtu_discovery_config(None)
+        .packet_threshold(5)
         .congestion_controller_factory(Arc::new(ObservingFactory {
             inner: BbrProfile::Standard.hysteria2_factory(40 * 1200),
             obs: server_obs2.clone(),
