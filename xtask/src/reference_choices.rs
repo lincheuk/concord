@@ -39,6 +39,7 @@ const NAMES: &[&str] = &[
     "Tokio",
     "Linux",
     "hyper",
+    "rose-bud",
 ];
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {

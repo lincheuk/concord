@@ -677,6 +677,7 @@ pub enum ProxyKind {
     Ssh(SshOpts),
     ShadowQuic(Box<ShadowQuicOpts>),
     Naive(Box<NaiveOpts>),
+    Bud(Box<super::BudOpts>),
 }
 
 impl ProxyKind {
@@ -706,6 +707,7 @@ impl ProxyKind {
             ProxyKind::Ssh(_) => "ssh",
             ProxyKind::ShadowQuic(_) => "shadowquic",
             ProxyKind::Naive(_) => "naive",
+            ProxyKind::Bud(_) => "bud",
         }
     }
 
@@ -736,6 +738,7 @@ impl ProxyKind {
             ProxyKind::Ssh(o) => Some((&o.server, o.port)),
             ProxyKind::ShadowQuic(o) => Some((&o.server, o.port)),
             ProxyKind::Naive(o) => Some((&o.server, o.port)),
+            ProxyKind::Bud(o) => Some((&o.server, o.port)),
         }
     }
 }

@@ -127,6 +127,7 @@ fn decode_line(
         "anytls" => plain_url::anytls(line, names, out),
         "naive+https" | "naive+quic" => plain_url::naive(scheme, line, names, out),
         "mierus" => decode_mieru(line, names, out),
+        "bud" => plain_url::bud(line, names, out),
         _ => {}
     }
 }

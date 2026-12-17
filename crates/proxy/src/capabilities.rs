@@ -16,6 +16,10 @@ fn minimal(kind: &str) -> Value {
         "trojan" | "anytls" => json!({"password": "p"}),
         "hysteria" => json!({"up": "10", "down": "10"}),
         "hysteria2" => json!({"password": "p"}),
+        "bud" => json!({
+            "server-key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+            "user-key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+        }),
         "tuic" => json!({"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "p"}),
         "masque" => {
             json!({"private-key": "invalid", "public-key": "invalid", "ip": "10.0.0.2"})

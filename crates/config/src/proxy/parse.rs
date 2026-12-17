@@ -7,6 +7,7 @@ use self::tls::{
     ech_opts, jls_auth, jls_opts, jls_plugin, plain_tls, reality_opts, shadow_tls_layer, tls_opts,
     tls_without_reality,
 };
+mod bud;
 mod masque;
 mod naive;
 mod transport;
@@ -51,6 +52,7 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "rematch",
     "gost-relay",
     "naive",
+    "bud",
 ];
 pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "easytier", "zerotier", "sudoku", "trusttunnel"];
 
@@ -217,6 +219,7 @@ fn parse_typed(
         "ssh" => ProxyKind::Ssh(parse_ssh(f)?),
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
         "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
+        "bud" => ProxyKind::Bud(Box::new(bud::parse(f)?)),
         _ => return quarantine("'type': unknown proxy type"),
     };
     Ok((kind, common, smux))

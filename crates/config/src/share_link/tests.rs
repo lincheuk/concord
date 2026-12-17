@@ -778,3 +778,49 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
     assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
     assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
 }
+
+#[test]
+fn bud_stealth_and_h3_links_round_trip() {
+    use crate::{Capabilities, ProxyParse, parse_proxy};
+
+    let skey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+    let ukey = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI";
+    let stealth = decode_link(&format!(
+        "bud://{ukey}@bud.example:443,20000-20063?key={skey}&cc=brutal&up=50&down=100Mbps&cipher=chacha&quic=block&zero-rtt=0&fast-open=1&padding=64&hop-interval=30&hop-silence=off&ack-threshold=10#bud-stealth"
+    ));
+    assert_eq!(stealth.len(), 1);
+    assert_eq!(stealth[0]["type"], "bud");
+    assert_eq!(stealth[0]["port"], "443");
+    assert_eq!(stealth[0]["ports"], "443,20000-20063");
+    assert_eq!(stealth[0]["server-key"], skey);
+    assert_eq!(stealth[0]["user-key"], ukey);
+    assert_eq!(stealth[0]["congestion-controller"], "brutal");
+    assert_eq!(stealth[0]["zero-rtt"], false);
+    assert_eq!(stealth[0]["fast-open"], true);
+    assert!(matches!(
+        parse_proxy(&stealth[0], &Capabilities::full()).unwrap(),
+        ProxyParse::Ok(_)
+    ));
+
+    let reencoded = encode_link(&stealth[0]);
+    let reparsed = decode_link(&reencoded);
+    assert_eq!(reparsed, stealth);
+
+    let pin = "00".repeat(32);
+    let h3 = decode_link(&format!(
+        "bud://0123456789abcdef@h3.example:443?key={skey}&secret=1&appearance=h3&path=%2Fapi%2Fv2%2Fsession&sni=cdn.example&pin={pin}&udp=0#bud-h3"
+    ));
+    assert_eq!(h3.len(), 1);
+    assert_eq!(h3[0]["appearance"], "h3");
+    assert_eq!(h3[0]["auth-path"], "/api/v2/session");
+    assert_eq!(h3[0]["user-secret"], "0123456789abcdef");
+    assert_eq!(h3[0]["fingerprint"], pin);
+    assert_eq!(h3[0]["udp"], false);
+    assert!(matches!(
+        parse_proxy(&h3[0], &Capabilities::full()).unwrap(),
+        ProxyParse::Ok(_)
+    ));
+
+    let reencoded_h3 = encode_link(&h3[0]);
+    assert_eq!(decode_link(&reencoded_h3), h3);
+}

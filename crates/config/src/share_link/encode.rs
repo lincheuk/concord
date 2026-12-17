@@ -107,6 +107,7 @@ pub fn encode_share_link(proxy: &Map) -> String {
         "anytls" => anytls(f),
         "naive" => naive(f),
         "mieru" => mieru(f),
+        "bud" => bud(f),
         _ => String::new(),
     }
 }
@@ -538,4 +539,70 @@ fn mieru(f: Fields<'_>) -> String {
     let host = bracketed(&f.str("server"));
     let user = user_text(&f.str("username"), Some(&f.str("password")));
     share_url("mierus", Some(user), &host, &query, &f.str("name"))
+}
+
+fn bud(f: Fields<'_>) -> String {
+    let server_key = f.str("server-key");
+    if server_key.is_empty() {
+        return String::new();
+    }
+    let user_key = f.str("user-key");
+    let user_secret = f.str("user-secret");
+    if user_key.is_empty() && user_secret.is_empty() {
+        return String::new();
+    }
+    let mut query = Query::new();
+    set(&mut query, "key", &server_key);
+    let user = if !user_key.is_empty() {
+        user_text(&user_key, None)
+    } else {
+        set(&mut query, "secret", "1");
+        user_text(&user_secret, None)
+    };
+    let port = f.str("port");
+    let ports = f.str("ports");
+    let host = if (port.is_empty() || port == "0") && !ports.is_empty() {
+        join_host_port(&f.str("server"), &ports)
+    } else {
+        set_if(&mut query, "ports", ports);
+        join_host_port(
+            &f.str("server"),
+            if port.is_empty() { "443" } else { &port },
+        )
+    };
+    let appearance = f.str("appearance");
+    if !appearance.is_empty() && !appearance.eq_ignore_ascii_case("stealth") {
+        set(&mut query, "appearance", &appearance);
+    }
+    set_if(&mut query, "path", f.str("auth-path"));
+    set_if(&mut query, "sni", f.str("sni"));
+    set_if(&mut query, "pin", f.str("fingerprint"));
+    if f.flag("skip-cert-verify") {
+        set(&mut query, "insecure", "1");
+    }
+    set_if(&mut query, "cc", f.str("congestion-controller"));
+    set_if(&mut query, "up", f.str("up"));
+    set_if(&mut query, "down", f.str("down"));
+    set_if(&mut query, "cipher", f.str("cipher"));
+    set_if(&mut query, "quic", f.str("quic"));
+    set_if(&mut query, "hop-interval", f.str("hop-interval"));
+    set_if(&mut query, "hop-silence", f.str("hop-silence"));
+    if let Some(Value::Bool(false)) = f.0.and_then(|m| m.get("zero-rtt")) {
+        set(&mut query, "zero-rtt", "0");
+    }
+    if f.flag("fast-open") {
+        set(&mut query, "fast-open", "1");
+    }
+    let padding = f.str("padding");
+    if padding.parse::<u32>().is_ok_and(|v| v > 0) {
+        set(&mut query, "padding", &padding);
+    }
+    let ack = f.str("ack-threshold");
+    if ack.parse::<u32>().is_ok_and(|v| v > 0) {
+        set(&mut query, "ack-threshold", &ack);
+    }
+    if let Some(Value::Bool(false)) = f.0.and_then(|m| m.get("udp")) {
+        set(&mut query, "udp", "0");
+    }
+    share_url("bud", Some(user), &host, &query, &f.str("name"))
 }

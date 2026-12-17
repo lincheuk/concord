@@ -64,6 +64,7 @@ commit. xtask's
   feature. `tikv-jemalloc-ctl 0.7.0` is not used because it pulls unmaintained `paste 1.0.15` (`RUSTSEC-2024-0436`),
   has no typed wrapper for `arena.4096.purge`, and its `raw::write` passes a non-null `newp` that jemalloc's
   `NEITHER_READ_NOR_WRITE()` guard (`jemalloc/src/ctl.c:1828-1835,2737`) rejects with `EPERM`.
+- rose-bud (`PROTOCOL.md`, `src/`), the Bud QUIC stealth and HTTP/3 proxy protocol specification and reference implementation.
 - A clean mihomo source archive and the sing-box build provenance are kept with the bench reference builds.
 
 ### Reference by area
@@ -93,6 +94,7 @@ something, read the reference's path for a host that supplies it.
 | TLS records and fingerprints | Go `crypto/tls` (`conn.go`); `metacubex/utls` for client fingerprints and REALITY | |
 | ShadowTLS | mihomo `3c0d10a5` self-contained `transport/shadowtls/` (`client.go:96-177`, `protocol.go:31-188`, `v2.go:89-212`, `v3.go:17-331`, `server.go:91-298`) and `listener/shadowtls/listener.go:20-75` | `sagernet/sing-shadowtls` (and `metacubex/sing-shadowtls`) are not on mihomo `3c0d10a5`'s default path; mihomo reimplemented ShadowTLS directly in `transport/shadowtls/` |
 | MASQUE | mihomo `3c0d10a5` `adapter/outbound/masque.go:51-78`, `transport/masque/masque.go:33-235`, `client_h2.go:27-138`, `l4proxy.go:82-116` | WARP H3/H2 CONNECT-IP and H3 L4 proxy |
+| Bud | rose-bud `PROTOCOL.md` and `src/` (`config.rs`, `session.rs`, `hop.rs`, `udp.rs`, `congestion.rs`, `h3/`) | Stealth QUIC v1 (`0x42756401`) with Noise NK 0-RTT and HTTP/3 appearance |
 | WireGuard | sing-box's wireguard-go (`device/`, `conn/`) | |
 | OpenVPN | mihomo `3f27ef39` `adapter/outbound/openvpn.go`, `transport/openvpn/` | OpenVPN 2.6 for the protocol where mihomo leaves a choice open |
 | NaiveProxy | naiveproxy `d04efe1e` `src/net/tools/naive/` for padding, Chromium `src/net/spdy/spdy_proxy_client_socket.cc` and `src/net/quic/quic_proxy_client_socket.cc` for the tunnel; sing-box `protocol/naive/outbound.go` for the options | cronet-go `naive_conn.go` pads without negotiating; it is not the wire reference |
@@ -1562,6 +1564,83 @@ each row's value to the code.
 | `proxy::anytls::session::CONTROL_WRITE_TIMEOUT` | 5 s | B | sing-anytls `580984e4` sets a 5 s socket write deadline before acquiring write access (`anytls.go:44`, `session.go:544-558`). Lock acquisition itself waits for write access or session closure (`session.go:464-470`). Concord enforces one 5 s absolute deadline from submission (or stream drop for FIN) across queue wait and wire flush or shutdown (`crates/proxy/src/anytls/writer.rs`, `send_control`, `write_control`). |
 | `proxy::anytls::session::OUT_QUEUE` | 1 | B | sing-anytls writes a frame synchronously under the session's one-slot write lock (`session.go:78`, `:446`, `:477`), as mihomo writes under connLock (`transport/anytls/session/session.go:445-447`): a writer waits for the frame before it. One queued frame, with the writer waiting for a slot, is the same back-pressure. |
 | `proxy::anytls::session::SYNACK_DEADLINE` | 3 s | B | Client stream-open watchdog: 3 s from the second stream onwards for peer version >= 2: `sing-anytls` `580984e4` `streamOpenTimeout = 3 * time.Second` (`anytls.go:43`, `session.go:188-202`) and mihomo `transport/anytls/session/session.go:148` (`util.NewDeadlineWatcher(time.Second*3, ...)`); distinct from `CONTROL_WRITE_TIMEOUT`. Concord ignores zero and saturates positive versions to `u8::MAX` by local choice (F526); sing-anytls converts to `uint32` (`session.go:399-403`). |
+| `proxy::bud::UDP_SESSION_CHAN` | 128 | O | Per-session outbound UDP channel depth, sized to match `tunnel::udp::OVERFLOW_CAPACITY` (`crates/proxy/src/bud/mod.rs:45`). |
+| `proxy::bud::client::DATAGRAM_RECV_BUF` | 1250000 | B | `rose-bud` `src/config.rs:166` sets Quinn `datagram_receive_buffer_size` to `1_250_000`; same value. |
+| `proxy::bud::client::DATAGRAM_SEND_BUF` | 1048576 | B | `rose-bud` `src/config.rs:167` sets Quinn `datagram_send_buffer_size` to `1 << 20`; same value. |
+| `proxy::bud::client::DECLARED_RATE_CONN_WINDOW` | 20971520 | B | `rose-bud` `src/config.rs:58` caps connection `receive_window` at `20 << 20` when the server declares a receive rate; same value. |
+| `proxy::bud::client::DECLARED_RATE_STREAM_WINDOW` | 8388608 | B | `rose-bud` `src/config.rs:56` caps `stream_receive_window` at `8 << 20` when the server declares a receive rate; same value. |
+| `proxy::bud::client::DEFAULT_CONN_WINDOW` | 134217728 | B | `rose-bud` `src/config.rs:164` sets default connection `receive_window` to `128 << 20`; same value. |
+| `proxy::bud::client::DEFAULT_STREAM_WINDOW` | 16777216 | B | `rose-bud` `src/config.rs:163` sets default `stream_receive_window` to `16 << 20`; same value. |
+| `proxy::bud::client::H3_UNI_STREAMS` | 16 | B | `rose-bud` `src/h3/mod.rs:54` (`UNI_STREAMS = 16`, applied in `src/connector.rs:508`); same value. |
+| `proxy::bud::client::INITIAL_MTU` | 1232 | B | `rose-bud` `src/config.rs:61` sets `INITIAL_MTU = 1232` (`PROTOCOL.md:422`); same value. |
+| `proxy::bud::client::INITIAL_RTT` | 100 ms | B | `rose-bud` `src/config.rs:157` sets `initial_rtt` to `100 ms`; same value. |
+| `proxy::bud::client::KEEP_ALIVE_MIN` | 15 s | B | `rose-bud` `src/client.rs:138` starts random keep-alive period at `15 s`; same value. |
+| `proxy::bud::client::KEEP_ALIVE_RANGE_MS` | 10001 | B | `rose-bud` `src/client.rs:138` and `src/client.rs:1211` pick randomly in `[15 s, 25 s]` inclusive (`10001` ms span); same span. |
+| `proxy::bud::client::LOSS_GATE_INTERVAL` | 1 s | B | `rose-bud` `src/udp.rs:488` re-evaluates QUIC auto-blocking loss statistics once per `1 s`; same interval. |
+| `proxy::bud::client::MAINT_HOP_TICK` | 100 ms | B | `rose-bud` `src/client.rs:785` ticks port-hop arrival maintenance every `100 ms`; same value. |
+| `proxy::bud::client::MAINT_IDLE_TICK` | 1 s | C | 1-second sweep cadence for UDP flow idle eviction at `UDP_FLOW_IDLE = 60 s` (`crates/proxy/src/bud/client.rs:52`, matching `rose-bud` `src/client.rs:37`). |
+| `proxy::bud::client::MAX_BIDI_STREAMS` | 1024 | B | `rose-bud` `src/config.rs:159` sets `max_concurrent_bidi_streams = 1024`; same value. |
+| `proxy::bud::client::MAX_IDLE_TIMEOUT` | 180 s | B | `rose-bud` `src/config.rs:155` sets `max_idle_timeout = 180 s`; same value. |
+| `proxy::bud::client::SEND_WINDOW` | 67108864 | B | `rose-bud` `src/config.rs:165` sets `send_window` to `64 << 20`; same value. |
+| `proxy::bud::client::UDP_FLOW_IDLE` | 60 s | B | `rose-bud` `src/client.rs:37` sets `FLOW_IDLE = 60 s`; same value. |
+| `proxy::bud::client::WATCHDOG_DEAD_TIMEOUT` | 15 s | B | `rose-bud` `src/client.rs:139` sets `dead_peer_timeout = 15 s`; same value. |
+| `proxy::bud::config::DEFAULT_ACK_THRESHOLD` | 10 | B | `rose-bud` `src/config.rs:52` sets `DEFAULT_ACK_THRESHOLD = 10`; same value. |
+| `proxy::bud::config::DEFAULT_HANDSHAKE_TIMEOUT` | 10 | B | `rose-bud` `src/client.rs:137` sets default `handshake_timeout = 10 s`; same value. |
+| `proxy::bud::config::MIN_HOP_INTERVAL_SECS` | 5 | B | `rose-bud` `src/cli.rs:207` floors `MIN_HOP_INTERVAL` at `5 s` (`PROTOCOL.md:594`); same value. |
+| `proxy::bud::congestion::BBR_INITIAL_PACKETS` | 32 | B | `rose-bud` `src/bbr.rs:187` starts Bud BBR at `INITIAL_WINDOW_PACKETS = 32`; same value. |
+| `proxy::bud::congestion::HISTORY_SECS` | 5 | B | `rose-bud` `src/congestion.rs:107` keeps 5 s of packet-loss history (`PROTOCOL.md:1723`); same window. |
+| `proxy::bud::congestion::INITIAL_WINDOW_PACKETS` | 10 | B | `rose-bud` `src/congestion.rs:113` sets `MIN_WINDOW_PACKETS = 10`; same value. |
+| `proxy::bud::congestion::LOSS_BUDGET_PACKETS` | 600 | B | `rose-bud` `src/congestion.rs:126` sets `LOSS_BUDGET_PACKETS = 600`; same value. |
+| `proxy::bud::congestion::MAX_BURST_PACKETS` | 10 | B | `rose-bud` `src/congestion.rs:118` caps burst at `MAX_BURST_PACKETS = 10`; same value. |
+| `proxy::bud::congestion::MAX_BURST_TIME_SECS` | 0.004 | B | `rose-bud` `src/congestion.rs:117` caps burst at `MAX_BURST_TIME = 4 ms`; same value. |
+| `proxy::bud::congestion::MAX_SERVER_DECLARED_RATE` | 1250000000 | C | Maximum 10 Gbps server declared rate bound (`crates/proxy/src/bud/congestion.rs:14`, within `rose-bud` `src/cli.rs:264` `MAX_RATE_MBPS`). |
+| `proxy::bud::congestion::MIN_ACK_RATE` | 0.8 | B | `rose-bud` `src/congestion.rs:111` floors `MIN_ACK_RATE = 0.8`; same value. |
+| `proxy::bud::congestion::MIN_BRUTAL_RATE` | 65536 | B | `rose-bud` `src/congestion.rs:133` sets `MIN_BRUTAL_RATE = 65_536`; same value. |
+| `proxy::bud::congestion::MIN_PACING_DELAY` | 1 ms | B | `rose-bud` `src/congestion.rs:115` sets `MIN_PACING_DELAY = 1 ms`; same value. |
+| `proxy::bud::congestion::MIN_SAMPLE_PACKETS` | 50 | B | `rose-bud` `src/congestion.rs:109` requires `MIN_SAMPLE_PACKETS = 50`; same value. |
+| `proxy::bud::congestion::SLOT_COUNT` | 6 | C | 5 completed 1-s history slots (`rose-bud` `src/congestion.rs:107`) plus 1 active current-second slot (`crates/proxy/src/bud/congestion.rs:15`). |
+| `proxy::bud::congestion::WINDOW_SLACK_SECS` | 0.025 | B | `rose-bud` `src/congestion.rs:122` adds `ACK_HOLD_SLACK = 25 ms` to Brutal congestion window; same value. |
+| `proxy::bud::h3::MAX_CONTROL_STREAM_BYTES` | 16384 | B | `rose-bud` `src/h3/mod.rs:61` limits `MAX_CONTROL_STREAM_BYTES` to `16 << 10`; same value. |
+| `proxy::bud::h3::MAX_QPACK_STREAM_BYTES` | 4096 | B | `rose-bud` `src/h3/mod.rs:59` limits `MAX_QPACK_STREAM_BYTES` to `4 << 10`; same value. |
+| `proxy::bud::h3::MAX_RESPONSE_BODY` | 4096 | B | `rose-bud` `src/h3/client.rs:14` caps `MAX_RESPONSE_BODY` at `4 << 10`; same value. |
+| `proxy::bud::h3::MAX_UNI_STREAMS_TOTAL` | 32 | B | `rose-bud` `src/h3/mod.rs:56` sets `MAX_UNI_STREAMS_TOTAL = 32`; same value. |
+| `proxy::bud::h3::READ_STEP` | 512 | O | Stack read chunk buffer size when incrementally scanning pre-tunnel HTTP/3 streams (`crates/proxy/src/bud/h3.rs:45`). |
+| `proxy::bud::h3_codec::MAX_FIELDS` | 64 | B | `rose-bud` `src/h3/codec.rs:43` caps header list size at `MAX_FIELDS = 64`; same value. |
+| `proxy::bud::h3_codec::MAX_FIELD_SECTION` | 16384 | B | `rose-bud` `src/h3/codec.rs:48` caps header block size at `MAX_FIELD_SECTION = 16 << 10`; same value. |
+| `proxy::bud::hop::ARRIVAL_BUCKETS` | 16 | B | `rose-bud` `src/hop.rs:156` sizes each shard at `ARRIVAL_BUCKETS = 16`; same value. |
+| `proxy::bud::hop::ARRIVAL_SHARDS` | 16 | B | `rose-bud` `src/hop.rs:155` sets `ARRIVAL_SHARDS = 16`; same value. |
+| `proxy::bud::hop::ARRIVAL_WAYS` | 4 | B | `rose-bud` `src/socket.rs:405` uses 4-way associativity per arrival bucket (`PATHS_PER_ADDRESS = 4`); same value. |
+| `proxy::bud::hop::AVOID_TIME` | 600 s | B | `rose-bud` `src/hop.rs:30` keeps dead hop ports in avoidance for `AVOID_TIME = 600 s`; same value. |
+| `proxy::bud::hop::DEFAULT_HOP_INTERVAL_MAX` | 36 s | B | `rose-bud` `src/hop.rs:58` sets default hop interval upper bound `36 s`; same value. |
+| `proxy::bud::hop::DEFAULT_HOP_INTERVAL_MIN` | 24 s | B | `rose-bud` `src/hop.rs:58` sets default hop interval lower bound `24 s`; same value. |
+| `proxy::bud::hop::DEFAULT_SILENCE` | 2 s | B | `rose-bud` `src/hop.rs:59` sets default silence threshold `2 s`; same value. |
+| `proxy::bud::hop::HOP_PROBE_BURST` | 2 | B | `rose-bud` `src/congestion.rs:735` sends `KICK_PACKETS = 2` probes on hop switches; same value. |
+| `proxy::bud::hop::HOP_PROBE_INTERVAL` | 250 ms | B | `rose-bud` `src/congestion.rs:739` uses `KICK_INTERVAL = 250 ms` between hop probe bursts; same value. |
+| `proxy::bud::hop::UNANSWERED_DATAGRAMS` | 3 | B | `rose-bud` `src/hop.rs:33` declares a port dead after `UNANSWERED_DATAGRAMS = 3`; same value. |
+| `proxy::bud::session::ZERO_RTT_MAX_BIDI_STREAMS` | 64 | B | `rose-bud` `src/config.rs:36` (`ZERO_RTT_MAX_BIDI_STREAMS = 64`, `PROTOCOL.md:385`); same value. |
+| `proxy::bud::session::ZERO_RTT_MAX_DATA` | 1048576 | B | `rose-bud` `src/config.rs:22` (`ZERO_RTT_MAX_DATA = 1 << 20`, `PROTOCOL.md:385`); same value. |
+| `proxy::bud::session::ZERO_RTT_MAX_DATAGRAM_FRAME` | 1200 | B | `rose-bud` `src/config.rs:38` (`ZERO_RTT_MAX_DATAGRAM_FRAME = 1200`, `PROTOCOL.md:385`); same value. |
+| `proxy::bud::session::ZERO_RTT_MAX_STREAM_DATA` | 2097152 | B | `rose-bud` `src/config.rs:31` (`ZERO_RTT_MAX_STREAM_DATA = 2 << 20`, `PROTOCOL.md:385`); same value. |
+| `proxy::bud::socket::NOTE_EXPIRE_SECS` | 2 | B | `rose-bud` `src/socket.rs:464` retains socket arrival notes for `ARRIVAL_SECONDS = 2`; same value. |
+| `proxy::bud::socket::NOTE_SWEEP_INTERVAL` | 2 s | B | `rose-bud` `src/socket.rs:383` sweeps per-flight path notes every `FLIGHT_SECONDS = 2 s`; same interval. |
+| `proxy::bud::socket::SCRATCH_CAP` | 2048 | O | Reusable thread-local QUIC datagram masking scratch buffer capacity covering `INITIAL_MTU` (`crates/proxy/src/bud/socket.rs:21`). |
+| `proxy::bud::stream::FIRST_FLIGHT_DATA` | 1024 | B | `rose-bud` `src/client.rs:35` waits for up to `FIRST_FLIGHT_DATA = 1024` bytes before committing a 0-RTT TCP request; same value. |
+| `proxy::bud::stream::REQUEST_TIMEOUT` | 10 s | B | `rose-bud` `src/server.rs:38` bounds TCP CONNECT request/response exchange to `REQUEST_TIMEOUT = 10 s`; same value. |
+| `proxy::bud::udp::MIN_BUDGET_DATAGRAMS` | 32 | B | `rose-bud` `src/budget.rs:23` guarantees `MIN_QUEUE_DATAGRAMS = 32`; same value. |
+| `proxy::bud::udp::MIN_REUSE_IDLE` | 5 s | B | `rose-bud` `src/udp.rs:51` waits `MIN_REUSE_IDLE = 5 s` before reusing quarantined flow IDs; same value. |
+| `proxy::bud::udp::REACK_INTERVAL` | 20 ms | B | `rose-bud` `src/udp.rs:54` throttles duplicate `FlowAck` responses to `20 ms`; same value. |
+| `proxy::bud::udp::REASSEMBLY_BYTES` | 4194304 | B | `rose-bud` `src/udp.rs:69` caps UDP fragment reassembly memory at `REASSEMBLY_BYTES = 4 << 20`; same value. |
+| `proxy::bud::udp::REASSEMBLY_SLOTS` | 64 | B | `rose-bud` `src/udp.rs:67` caps concurrent incomplete fragmented UDP packets at `64`; same value. |
+| `proxy::bud::udp::REASSEMBLY_TTL` | 5 s | B | `rose-bud` `src/udp.rs:65` expires incomplete UDP fragments after `5 s`; same value. |
+| `proxy::bud::udp::RESET_BURST` | 16 | B | `rose-bud` `src/udp.rs:56` sets `RESET_BURST = 16`; same value. |
+| `proxy::bud::udp::RESET_MEMORY` | 18 | B | `rose-bud` `src/udp.rs:63` remembers the last `RESET_BURST + 2 = 18` reset flow IDs; same value. |
+| `proxy::bud::udp::RESET_REFILL_INTERVAL` | 50 ms | B | `rose-bud` `src/udp.rs:57` refills one reset token every `50 ms`; same value. |
+| `proxy::bud::udp::RESET_REPEAT` | 100 ms | B | `rose-bud` `src/udp.rs:59` deduplicates repeated resets within `100 ms`; same value. |
+| `proxy::bud::udp::TARGET_BUDGET_DELAY_SECS` | 0.075 | B | `rose-bud` `src/budget.rs:21` targets `QUEUE_TIME = 75 ms` for the UDP send queue budget; same value. |
+| `proxy::bud::wire::AUTO_ENTER_LOSS` | 0.02 | B | `rose-bud` `src/quic.rs:154` enables QUIC-on-443 blocking when loss reaches `0.02`; same threshold. |
+| `proxy::bud::wire::AUTO_EXIT_LOSS` | 0.005 | B | `rose-bud` `src/quic.rs:156` exits QUIC-on-443 blocking when loss drops below `0.005`; same threshold. |
+| `proxy::bud::wire::AUTO_MIN_HOLD` | 300 s | B | `rose-bud` `src/quic.rs:158` holds `auto` QUIC blocking active for at least `300 s`; same value. |
+| `proxy::bud::wire::AUTO_MIN_SAMPLES` | 50 | B | `rose-bud` `src/quic.rs:160` requires at least `50` packet samples before switching `auto` QUIC blocking; same value. |
 | `proxy::dgram::stream::INITIAL_READ_BUFFER` | 16384 | B | sing reads one UDP packet into UDPBufferSize = 16 KiB (`common/buf/buffer_standard.go:7`), as mihomo does (`common/pool/buffer_standard.go:13`, sized for TUN's 9000-byte MTU); same value. |
 | `proxy::dgram::stream::MAX_QUEUED` | 65536 | C | sing writes each frame synchronously (`common/uot/conn.go::WritePacket`), a backlog of one frame; one frame is at most its 2-byte length, 65535 bytes (`common/uot/conn.go:138`), so a send waits once a frame's worth is queued. |
 | `proxy::dgram::stream::MAX_READ_BUFFER` | 131072 | C | A frame carries a 2-byte length (sing `common/uot/conn.go:138`), so it is at most 65535 bytes plus its header; the read buffer doubles from INITIAL_READ_BUFFER until one fits, and the first power of two above that is 2 x 65536. |
@@ -2064,3 +2143,12 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `proxy::server::shadowquic::crypto::*` | RFC 8446 §6 alerts decrypt_error = 51 and internal_error = 80; RFC 9001 §5.3 QUIC AEAD 12-byte IV and 16-byte tag; RFC 9000 §15 QUIC v1 = 0x00000001; RFC 9000 §18.2 transport parameter IDs (`0x00`, `0x0f`) |
 | `proxy::server::shadowquic::forwarder::MAX_DCID_LEN`, `proxy::server::shadowquic::forwarder::MIN_DCID_LEN`, `proxy::server::shadowquic::forwarder::MIN_QUIC_INITIAL_LEN`, `proxy::server::shadowquic::forwarder::QUIC_V1_BYTES` | RFC 9000 §7.2 / §17.2 Initial DCID 8..=20 bytes; RFC 9000 §14.1 minimum 1200-byte Initial datagram; RFC 9000 §15 QUIC v1 version bytes `[0, 0, 0, 1]` |
 | `platform::mem::process_memory_footprint::REV1_COUNT`, `platform::mem::process_memory_footprint::TASK_VM_INFO` | Apple `<mach/task_info.h>` `TASK_VM_INFO = 22` and `TASK_VM_INFO_REV1_COUNT` (`size_of::<TaskVmInfoRev1>() / size_of::<u32>()`, `sing` `v0.9.7` `common/memory/memory_darwin.go:40-46`) |
+| `config::proxy::parse::bud::*` | Bud configuration bounds: `MIN_USER_SECRET_LEN = 16`, `MAX_PADDING = 4096`, `MAX_ACK_THRESHOLD = 100` (`rose-bud` `src/keys.rs:22`, `src/protocol.rs:32`, `src/config.rs:44`) |
+| `proxy::bud::crypto::*` | Bud v1 version `0x4275_6401` (`rose-bud` `src/config.rs:14`), X25519 / SHA-256 / ChaCha20-Poly1305 / AES-128-GCM / HMAC key and MAC sizes (`KEY_LEN = 32`, `HASH_LEN = 32`, `AEAD_KEY_LEN = 32`, `NONCE_LEN = 12`, `TAG_LEN = 16`, `UID_LEN = 8`, `MIN_USER_SECRET_LEN = 16`, `FINISH_LEN = 16`, `MASK_KEY_LEN = 16`, `HMAC_BLOCK_LEN = 64`, `IPAD_BYTE = 0x36`, `OPAD_BYTE = 0x5c`; RFC 2104, RFC 7748, RFC 8439, `rose-bud` `src/keys.rs:18-22`), and Noise NK handshake message and sealed record limits (`MSG1_FIXED_LEN = 64`, `MSG2_FIXED_LEN = 34`, `MAX_PAYLOAD_LEN = 1024`, `MIN_SEALED_LEN = 16`, `MAX_SEALED_LEN = 1040`, `MAX_CLIENT_HELLO = 512`, `MAX_SERVER_SETTINGS = 512`; `rose-bud` `src/config.rs:17-19`, `PROTOCOL.md:84`) |
+| `proxy::bud::h3::H3_CLOSED_CRITICAL_STREAM`, `proxy::bud::h3::H3_FRAME_UNEXPECTED`, `proxy::bud::h3::H3_MISSING_SETTINGS`, `proxy::bud::h3::H3_STREAM_CREATION_ERROR`, `proxy::bud::h3::MAX_AUTH_PATH`, `proxy::bud::h3::MIN_AUTH_PATH`, `proxy::bud::h3::SETTING_MAX_FIELD_SECTION_SIZE`, `proxy::bud::h3::SETTING_QPACK_BLOCKED_STREAMS`, `proxy::bud::h3::SETTING_QPACK_MAX_TABLE_CAPACITY`, `proxy::bud::h3::STREAM_CONTROL`, `proxy::bud::h3::STREAM_PUSH`, `proxy::bud::h3::STREAM_QPACK_DECODER`, `proxy::bud::h3::STREAM_QPACK_ENCODER` | HTTP/3 unidirectional stream types (`0x00..=0x03`, RFC 9114 §6.2, RFC 9204 §4.2), HTTP/3 SETTINGS (`0x01`, `0x06`, `0x07`, RFC 9114 §7.2.4, RFC 9204 §5, `rose-bud` `src/h3/codec.rs:24-26`), HTTP/3 error codes (`0x103`, `0x104`, `0x105`, `0x10a`, RFC 9114 §8.1), and Bud `auth-path` length bounds `2..=1024` (`rose-bud` `src/h3/mod.rs:208`) |
+| `proxy::bud::h3_codec::FRAME_DATA`, `proxy::bud::h3_codec::FRAME_HEADERS`, `proxy::bud::h3_codec::FRAME_PUSH_PROMISE`, `proxy::bud::h3_codec::FRAME_SETTINGS`, `proxy::bud::h3_codec::H3_EXCESSIVE_LOAD`, `proxy::bud::h3_codec::H3_FRAME_ERROR`, `proxy::bud::h3_codec::H3_MESSAGE_ERROR`, `proxy::bud::h3_codec::H3_SETTINGS_ERROR`, `proxy::bud::h3_codec::QPACK_DECOMPRESSION_FAILED` | HTTP/3 frame types `DATA = 0`, `HEADERS = 1`, `SETTINGS = 4`, `PUSH_PROMISE = 5` (RFC 9114 §7.2), HTTP/3 error codes (`0x106`, `0x107`, `0x109`, `0x10e`, RFC 9114 §8.1), and QPACK decompression failure `0x200` (RFC 9204 §6) |
+| `proxy::bud::mask::*` | QUIC header form and fixed bits (`0x80`, `0x40`, RFC 9000 §17), CID lengths (`SERVER_CID_LEN = 8`, `INITIAL_DCID_LEN = 16`, `MAX_CID_LEN = 20`, `rose-bud` `PROTOCOL.md:341`), 62-bit QUIC varint maximum `2^62 - 1` (`rose-bud` `src/config.rs:341`, RFC 9000 §16), and Bud masked datagram minimum sizes (`MIN_SHORT_DATAGRAM = 32`, `MIN_LONG_DATAGRAM = 48`, `rose-bud` `src/mask.rs:20-22`, `PROTOCOL.md:447`) |
+| `proxy::bud::packet::*` | QUIC header protection sample length `16` bytes and AEAD confidentiality/integrity packet limits (RFC 9001 §5.4.2, §6.6), and Bud packet-padding constants (`PAD_JITTER_MASK = 15`, `PAD_BASE_WIDE = 27`, `PAD_BASE_CID8 = 19`, `rose-bud` `src/packet.rs:36-51`, `PROTOCOL.md:426`) |
+| `proxy::bud::session::SERVER_FLAG_EARLY_DATA` | Bud Noise message-2 early-data acceptance bit `0x01` (`rose-bud` `src/session.rs:34`, `PROTOCOL.md:165`) |
+| `proxy::bud::udp::FORM_COMPACT`, `proxy::bud::udp::FORM_FRAGMENT`, `proxy::bud::udp::FORM_FULL`, `proxy::bud::udp::MAX_UDP_PAYLOAD`, `proxy::bud::udp::OP_FLOW_ACK`, `proxy::bud::udp::OP_FLOW_RESET` | Bud UDP datagram form tags (`0`, `1`, `2`), control opcodes (`1`, `2`), and 16-bit UDP payload cap `65535` (`rose-bud` `src/udp.rs:23-47`, `PROTOCOL.md:1525`) |
+| `proxy::bud::wire::*` | Bud proxy-layer TLV record/field tags, TCP `CMD_TCP_CONNECT = 1`, SOCKS address tags (`1`, `3`, `4`), `FORM_CONTROL = 3`, `OP_PROBE = 3`, flow table bounds (`1024`, `65536`), request/response padding limits (`4096`, `4105`), and inner QUIC UDP/443 Initial packet format constants (`QUIC_BLOCK_PORT = 443`, `MIN_INITIAL_DATAGRAM = 1200`, `QUIC_V1 = 1`, `QUIC_V2 = 0x6b3343cf`, `QUIC_MIN_INITIAL_LENGTH = 18`; RFC 9000 §14.1, §17.2.2, RFC 9369, `rose-bud` `src/protocol.rs:16-41`, `src/quic.rs:18`, `src/udp.rs:31-39`, `PROTOCOL.md:1380`) |

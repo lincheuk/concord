@@ -535,7 +535,8 @@
       "dns",
       "rematch",
       "gost-relay",
-      "naive"
+      "naive",
+      "bud"
     ],
     "t2": [
       "tailscale",

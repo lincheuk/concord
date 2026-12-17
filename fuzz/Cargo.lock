@@ -918,6 +918,7 @@ name = "concord-proxy"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aes-gcm",
  "arc-swap",
  "argon2",
  "async-trait",
@@ -977,6 +978,7 @@ dependencies = [
  "tracing",
  "uuid",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
