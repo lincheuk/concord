@@ -113,10 +113,13 @@ impl AsyncUdpSocket for BudUdpSocket {
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         let now = Instant::now();
-        let dest = if let Some(hop_mutex) = &self.hop {
-            lock(hop_mutex).destination(now, &mut random_below)
+        let (dest, copy_to) = if let Some(hop_mutex) = &self.hop {
+            let mut hop = lock(hop_mutex);
+            let dest = hop.destination(now, &mut random_below);
+            let copy_to = hop.duplicate_destination(transmit.contents, &mut random_below);
+            (dest, copy_to)
         } else {
-            transmit.destination
+            (transmit.destination, None)
         };
 
         let result = if let Some(mask) = &self.mask {
@@ -136,7 +139,18 @@ impl AsyncUdpSocket for BudUdpSocket {
                 segment_size: None,
                 src_ip: transmit.src_ip,
             };
-            self.inner.try_send(&wrapped)
+            let sent = self.inner.try_send(&wrapped);
+            if sent.is_ok()
+                && let Some(other) = copy_to
+            {
+                let copy = Transmit {
+                    destination: other,
+                    ..wrapped
+                };
+                // Best effort: a copy that does not fit the socket buffer is no loss.
+                let _ = self.inner.try_send(&copy);
+            }
+            sent
         } else {
             let wrapped = Transmit {
                 destination: dest,

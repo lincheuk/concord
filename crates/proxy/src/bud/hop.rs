@@ -22,6 +22,14 @@ pub(crate) const DEFAULT_HOP_INTERVAL_MAX: Duration = Duration::from_secs(36);
 pub(crate) const AVOID_TIME: Duration = Duration::from_secs(600);
 pub(crate) const HOP_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const HOP_PROBE_BURST: u64 = 2;
+/// Silence after which a port is left while the client's first flight has had no answer
+/// at all. Leaving costs nothing then (every port of the set is served, and the server
+/// binds the connection to whichever port the flight reaches), and a dead or throttled
+/// first port would otherwise cost the whole configured silence plus quinn's backed-off
+/// retransmission timer. Once the server answered, the configured silence applies again:
+/// a client that leaves the port of message 2 before the server has its finish deadlocks
+/// the handshake (the server hears Handshake packets only where the flight came from).
+pub(crate) const FIRST_FLIGHT_SILENCE: Duration = Duration::from_millis(600);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PortSet {
@@ -313,11 +321,22 @@ pub(crate) fn each_tag(datagram: &[u8], mut note: impl FnMut(&[u8; TAG_LEN])) {
 #[derive(Default)]
 pub(crate) struct HopMemory {
     avoided: Mutex<HashMap<(IpAddr, u16), Instant>>,
+    good: Mutex<HashMap<IpAddr, u16>>,
 }
 
 impl HopMemory {
     pub(crate) fn avoid(&self, ip: IpAddr, port: u16, until: Instant) {
         lock(&self.avoided).insert((ip.to_canonical(), port), until);
+    }
+
+    /// A port that answered the handshake of a connection: the next connection to the same
+    /// address starts there instead of at a random port.
+    pub(crate) fn note_good(&self, ip: IpAddr, port: u16) {
+        lock(&self.good).insert(ip.to_canonical(), port);
+    }
+
+    pub(crate) fn good(&self, ip: IpAddr) -> Option<u16> {
+        lock(&self.good).get(&ip.to_canonical()).copied()
     }
 
     pub(crate) fn forgive(&self, ip: IpAddr, port: u16) {
@@ -454,6 +473,12 @@ pub(crate) struct Hop {
     third_at: Option<Instant>,
     pending_avoid: Option<u16>,
     answered_before: bool,
+    /// The server answered (an authenticated Handshake or 1-RTT packet arrived).
+    heard: bool,
+    /// Acknowledgements counted when message 2 was first seen; one more means the
+    /// server has the client's finish, and the handshake no longer pins the port.
+    finish_acks: Option<u64>,
+    confirmed: bool,
     established: Arc<ClientOutcome>,
     memory: Arc<HopMemory>,
 }
@@ -470,6 +495,12 @@ impl Hop {
         let ip = canonical.ip().to_canonical();
         let first = config.first_port.unwrap_or_else(|| {
             let avoided = memory.avoided(ip, now);
+            if let Some(good) = memory.good(ip)
+                && config.ports.contains(good)
+                && !avoided.contains(&good)
+            {
+                return good;
+            }
             let candidates: Vec<u16> = config
                 .ports
                 .iter()
@@ -504,6 +535,9 @@ impl Hop {
             third_at: None,
             pending_avoid: None,
             answered_before: false,
+            heard: false,
+            finish_acks: None,
+            confirmed: false,
             established,
             memory,
         };
@@ -534,7 +568,32 @@ impl Hop {
         rng: &mut dyn FnMut(u32) -> u32,
     ) -> SocketAddr {
         let ip = self.shared.ip;
+        let peer_finished = self.established.peer_finished.load(Ordering::Acquire);
+        if !self.confirmed && peer_finished {
+            let acks = self.shared.acked_count();
+            match self.finish_acks {
+                None => self.finish_acks = Some(acks),
+                Some(at) if acks > at => self.confirmed = true,
+                Some(_) => {}
+            }
+        }
         let answered = self.shared.answered.swap(0, Ordering::Relaxed);
+        if answered != 0 {
+            self.heard = true;
+        }
+        if !self.confirmed
+            && answered != 0
+            && answered != u32::from(self.current()) + 1
+            && let Ok(port) = u16::try_from(answered - 1)
+            && self.shared.ports.contains(port)
+        {
+            // Until the handshake is confirmed the connection lives at the port the server
+            // answers from (the one its copy of the flight reached first): follow it, or the
+            // client's Handshake packets go where the server does not take them.
+            self.shared.current.store(port, Ordering::Relaxed);
+            self.unanswered = 0;
+            self.third_at = None;
+        }
         if answered == u32::from(self.current()) + 1 {
             self.unanswered = 0;
             self.third_at = None;
@@ -544,14 +603,22 @@ impl Hop {
                     self.memory.avoid(ip, port, now + AVOID_TIME);
                 }
                 self.memory.forgive(ip, self.current());
+                self.memory.note_good(ip, self.current());
             }
         }
+        let silence = self.config.silence.map(|configured| {
+            if self.heard {
+                configured
+            } else {
+                configured.min(FIRST_FLIGHT_SILENCE)
+            }
+        });
         let leave = self.shared.leave.swap(0, Ordering::Relaxed);
         if leave == self.shared.generation() + 1 {
             if self.change(now, true, rng) {
                 self.shared.unacked.fetch_add(1, Ordering::Relaxed);
             }
-        } else if self.config.silence.is_some_and(|silence| {
+        } else if silence.is_some_and(|silence| {
             self.third_at
                 .is_some_and(|third| now.saturating_duration_since(third) >= silence)
         }) {
@@ -565,6 +632,34 @@ impl Hop {
             self.shared.scheduled.fetch_add(1, Ordering::Relaxed);
         }
         SocketAddr::new(self.shared.canonical.ip(), self.current())
+    }
+
+    /// Another port of the set for a copy of a datagram of the client's first flight
+    /// (Initial and 0-RTT packets only) as long as the server has not answered: the copy
+    /// makes the flight survive a dead port and a lost datagram at once. The server binds
+    /// the connection to the port the first copy reached and takes the other for a
+    /// retransmission; the client then follows the port the answer comes from.
+    pub(crate) fn duplicate_destination(
+        &self,
+        datagram: &[u8],
+        rng: &mut dyn FnMut(u32) -> u32,
+    ) -> Option<SocketAddr> {
+        if self.heard
+            || self.established.peer_finished.load(Ordering::Acquire)
+            || !first_flight_only(datagram)
+        {
+            return None;
+        }
+        let len = self.shared.ports.len();
+        if len < 2 {
+            return None;
+        }
+        let current = self.current();
+        let start = rng(len);
+        (0..len)
+            .map(|i| self.shared.ports.nth((start + i) % len))
+            .find(|port| *port != current)
+            .map(|port| SocketAddr::new(self.shared.canonical.ip(), port))
     }
 
     pub(crate) fn sent(&mut self, now: Instant, datagrams: u32) {
@@ -611,4 +706,24 @@ impl Hop {
         self.shared.generation.fetch_add(1, Ordering::Relaxed);
         true
     }
+}
+
+/// Whether every packet of a (not yet masked) datagram is an Initial or 0-RTT packet.
+fn first_flight_only(datagram: &[u8]) -> bool {
+    let mut rest = datagram;
+    let mut any = false;
+    while !rest.is_empty() {
+        let Some(header) = LongHeader::parse(rest) else {
+            return false;
+        };
+        if !matches!(header.ty, LongType::Initial | LongType::ZeroRtt) || header.packet_len == 0 {
+            return false;
+        }
+        any = true;
+        let Some(next) = rest.get(header.packet_len..) else {
+            return false;
+        };
+        rest = next;
+    }
+    any
 }
