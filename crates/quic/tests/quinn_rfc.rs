@@ -2285,3 +2285,28 @@ fn client_zero_rtt_ack_does_not_confirm_the_handshake() {
     assert!(probes.contains(&Some(2)), "Handshake probes: {probes:?}");
     assert!(!probes.contains(&None), "1-RTT probes: {probes:?}");
 }
+
+/// `PathStats::rx_gaps` counts the 1-RTT numbers a packet skipped past and takes one back for
+/// each that arrives late.
+#[test]
+fn skipped_packet_numbers_count_as_received_gaps_until_they_arrive() {
+    let mut pair = WirePair::new(false, Duration::from_millis(10));
+    let server_cid = pair.connect_and_capture_server_cids()[0].1;
+    let from = pair.client.addr;
+    let ping = pair.build_1rtt(&server_cid, &[0x01]);
+    pair.server.deliver(pair.now, from, ping);
+    let before = pair.server.conn().stats().path.rx_gaps;
+
+    let late = pair.build_1rtt(&server_cid, &[0x01]);
+    pair.next_injected_pn += 2;
+    let ping = pair.build_1rtt(&server_cid, &[0x01]);
+    pair.server.deliver(pair.now, from, ping);
+    assert_eq!(pair.server.conn().stats().path.rx_gaps, before + 3);
+
+    pair.server.deliver(pair.now, from, late);
+    assert_eq!(pair.server.conn().stats().path.rx_gaps, before + 2);
+
+    let ping = pair.build_1rtt(&server_cid, &[0x01]);
+    pair.server.deliver(pair.now, from, ping);
+    assert_eq!(pair.server.conn().stats().path.rx_gaps, before + 2);
+}

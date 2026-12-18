@@ -42,7 +42,7 @@ const QUIC_MIN_INITIAL_LENGTH: u64 = 18;
 const AUTO_MIN_SAMPLES: u64 = 50;
 const AUTO_ENTER_LOSS: f64 = 0.02;
 const AUTO_EXIT_LOSS: f64 = 0.005;
-const AUTO_MIN_HOLD: Duration = Duration::from_secs(300);
+pub(crate) const AUTO_MIN_HOLD: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum QuicPolicy {

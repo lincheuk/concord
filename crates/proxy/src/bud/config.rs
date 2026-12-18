@@ -43,6 +43,11 @@ pub(crate) struct BudConfig {
     pub(crate) congestion: CongestionControl,
     pub(crate) up_rate: u64,
     pub(crate) down_rate: u64,
+    /// No receive rate configured (or `auto`): each tunnel declares what [`RateMemory`]
+    /// learned of the path.
+    ///
+    /// [`RateMemory`]: super::rate::RateMemory
+    pub(crate) auto_down: bool,
     pub(crate) quic_override: Option<QuicPolicy>,
     pub(crate) padding: u16,
     pub(crate) ack_threshold: u32,
@@ -82,7 +87,13 @@ impl BudConfig {
         };
         let congestion = CongestionControl::parse(&opts.congestion_controller);
         let up_rate = parse_declared_rate(&opts.up, "up", congestion == CongestionControl::Brutal)?;
-        let down_rate = parse_declared_rate(&opts.down, "down", false)?;
+        let auto_down =
+            opts.down.trim().is_empty() || opts.down.trim().eq_ignore_ascii_case("auto");
+        let down_rate = if auto_down {
+            0
+        } else {
+            parse_declared_rate(&opts.down, "down", false)?
+        };
         let quic_override = QuicPolicy::from_opt(&opts.quic);
         let ack_threshold = if opts.ack_threshold == 0 {
             DEFAULT_ACK_THRESHOLD
@@ -103,6 +114,7 @@ impl BudConfig {
             congestion,
             up_rate,
             down_rate,
+            auto_down,
             quic_override,
             padding: opts.padding.min(MAX_PADDING),
             ack_threshold,
@@ -115,9 +127,10 @@ impl BudConfig {
         })
     }
 
-    pub(crate) fn hello_payload(&self) -> Result<Vec<u8>, BuildError> {
+    /// The hello of a tunnel that declares `down_rate` (bytes per second, 0 = unknown).
+    pub(crate) fn hello_payload(&self, down_rate: u64) -> Result<Vec<u8>, BuildError> {
         Hello {
-            down_rate: self.down_rate,
+            down_rate,
             features: if self.udp { FEATURE_UDP } else { 0 },
             flow_table_size: DEFAULT_FLOW_TABLE_SIZE,
         }

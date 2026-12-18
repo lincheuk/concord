@@ -23,6 +23,7 @@ use super::h3::{self, Control as H3Control};
 use super::hop::{HOP_PROBE_BURST, HOP_PROBE_INTERVAL, Hop, HopMemory, HopShared, random_below};
 use super::mask::{ClientOutcome, INITIAL_DCID_LEN, Mask};
 use super::packet::BudCipher;
+use super::rate::{RateMemory, RateProbe};
 use super::session::{ClientCrypto, ResetKey, ZeroCidGenerator, unix_seconds};
 use super::socket::BudUdpSocket;
 use super::stream::StreamActivity;
@@ -61,6 +62,9 @@ pub(crate) struct BudTunnel {
     pub(crate) activity: Arc<StreamActivity>,
     close_pass: Arc<ClosePass>,
     closed: Arc<AtomicBool>,
+    /// Set when the learned receive rate moved away from what this tunnel declared: new
+    /// streams get a fresh tunnel, the ones here run to their end.
+    retired: AtomicBool,
     pub(crate) udp: Arc<UdpTunnelState>,
     pub(crate) sessions: SessionMap,
     quic_policy: Arc<AtomicU8>,
@@ -72,7 +76,9 @@ pub(crate) struct BudTunnel {
 
 impl BudTunnel {
     pub(crate) fn is_usable(&self) -> bool {
-        self.conn.close_reason().is_none() && !self.closed.load(Ordering::Acquire)
+        self.conn.close_reason().is_none()
+            && !self.closed.load(Ordering::Acquire)
+            && !self.retired.load(Ordering::Acquire)
     }
 
     pub(crate) fn close(&self) {
@@ -127,6 +133,7 @@ pub(crate) struct Connector<'a> {
     pub(crate) egress: &'a Egress,
     pub(crate) tasks: &'a Tasks,
     pub(crate) hop_memory: &'a Arc<HopMemory>,
+    pub(crate) rate_memory: &'a Arc<RateMemory>,
 }
 
 impl<'a> Connector<'a> {
@@ -134,11 +141,12 @@ impl<'a> Connector<'a> {
         &self,
         hop_shared: Option<&Arc<HopShared>>,
         close_pass: &Arc<ClosePass>,
+        declared: u64,
     ) -> (Arc<quinn::TransportConfig>, Option<BrutalHandle>) {
         let mut cfg = transport_config();
         let keep_alive =
             KEEP_ALIVE_MIN + Duration::from_millis(u64::from(random_below(KEEP_ALIVE_RANGE_MS)));
-        let (default_stream, default_conn) = if self.config.down_rate > 0 {
+        let (default_stream, default_conn) = if declared > 0 {
             (DECLARED_RATE_STREAM_WINDOW, DECLARED_RATE_CONN_WINDOW)
         } else {
             (DEFAULT_STREAM_WINDOW, DEFAULT_CONN_WINDOW)
@@ -221,7 +229,15 @@ impl<'a> Connector<'a> {
         cx: &DialCx<'_>,
         remote: SocketAddr,
     ) -> io::Result<Arc<BudTunnel>> {
-        let hello = self.config.hello_payload().map_err(io::Error::other)?;
+        let declared = if self.config.auto_down {
+            self.rate_memory.declare()
+        } else {
+            self.config.down_rate
+        };
+        let hello = self
+            .config
+            .hello_payload(declared)
+            .map_err(io::Error::other)?;
         let inner = self.bind_inner_socket(cx, remote).await?;
         let outcome = Arc::new(ClientOutcome::default());
         let closed = Arc::new(AtomicBool::new(false));
@@ -246,7 +262,8 @@ impl<'a> Connector<'a> {
                     )
                 });
                 let hop_shared = hop_obj.as_ref().map(|h| h.shared().clone());
-                let (transport, brutal) = self.build_transport(hop_shared.as_ref(), &close_pass);
+                let (transport, brutal) =
+                    self.build_transport(hop_shared.as_ref(), &close_pass, declared);
                 let socket = BudUdpSocket::stealth(
                     inner,
                     remote,
@@ -270,6 +287,7 @@ impl<'a> Connector<'a> {
                     closed,
                     hop_shared,
                     brutal,
+                    declared,
                 )
                 .await
             }
@@ -279,7 +297,7 @@ impl<'a> Connector<'a> {
                 authority,
                 auth_path,
             } => {
-                let (transport, brutal) = self.build_transport(None, &close_pass);
+                let (transport, brutal) = self.build_transport(None, &close_pass, declared);
                 let socket = BudUdpSocket::h3_ecn_stripped(inner, remote);
                 self.finish_h3(
                     remote,
@@ -296,6 +314,7 @@ impl<'a> Connector<'a> {
                     close_pass,
                     closed,
                     brutal,
+                    declared,
                 )
                 .await
             }
@@ -318,6 +337,7 @@ impl<'a> Connector<'a> {
         closed: Arc<AtomicBool>,
         hop_shared: Option<Arc<HopShared>>,
         brutal: Option<BrutalHandle>,
+        declared: u64,
     ) -> io::Result<Arc<BudTunnel>> {
         let mut endpoint_config = quinn::EndpointConfig::new(Arc::new(ResetKey::random()));
         endpoint_config
@@ -388,6 +408,7 @@ impl<'a> Connector<'a> {
             hop_shared,
             brutal,
             None,
+            declared,
         );
         if let Some(wait_rx) = early_wait {
             let t_bg = tunnel.clone();
@@ -432,6 +453,7 @@ impl<'a> Connector<'a> {
         close_pass: Arc<ClosePass>,
         closed: Arc<AtomicBool>,
         brutal: Option<BrutalHandle>,
+        declared: u64,
     ) -> io::Result<Arc<BudTunnel>> {
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -483,6 +505,7 @@ impl<'a> Connector<'a> {
             None,
             brutal,
             Some(h3_ctrl),
+            declared,
         );
         tunnel.apply_raw_settings(&raw_settings);
         tunnel.ready_notify.notify_waiters();
@@ -502,6 +525,7 @@ impl<'a> Connector<'a> {
         hop_shared: Option<Arc<HopShared>>,
         brutal: Option<BrutalHandle>,
         h3_control: Option<H3Control>,
+        declared: u64,
     ) -> Arc<BudTunnel> {
         close_on_stop(self.tasks, conn.clone());
         let counters = Arc::new(UdpCounters::default());
@@ -530,6 +554,7 @@ impl<'a> Connector<'a> {
             activity,
             close_pass,
             closed,
+            retired: AtomicBool::new(false),
             udp,
             sessions,
             quic_policy,
@@ -539,7 +564,13 @@ impl<'a> Connector<'a> {
             _h3_control: h3_control,
         });
         spawn_datagram_reader(self.tasks, &tunnel);
-        spawn_maintenance(self.tasks, &tunnel, hop_shared);
+        let learn = self.config.auto_down.then(|| {
+            (
+                self.rate_memory.clone(),
+                RateProbe::new(declared, Instant::now(), &tunnel.conn.stats()),
+            )
+        });
+        spawn_maintenance(self.tasks, &tunnel, hop_shared, learn);
         tunnel
     }
 }
@@ -578,7 +609,12 @@ fn spawn_datagram_reader(tasks: &Tasks, tunnel: &Arc<BudTunnel>) {
     });
 }
 
-fn spawn_maintenance(tasks: &Tasks, tunnel: &Arc<BudTunnel>, hop_shared: Option<Arc<HopShared>>) {
+fn spawn_maintenance(
+    tasks: &Tasks,
+    tunnel: &Arc<BudTunnel>,
+    hop_shared: Option<Arc<HopShared>>,
+    mut learn: Option<(Arc<RateMemory>, RateProbe)>,
+) {
     let weak = Arc::downgrade(tunnel);
     let tick = if hop_shared.is_some() {
         MAINT_HOP_TICK
@@ -671,6 +707,17 @@ fn spawn_maintenance(tasks: &Tasks, tunnel: &Arc<BudTunnel>, hop_shared: Option<
                     t.udp.block_quic.store(block, Ordering::Release);
                 }
                 lock(&t.udp.mux).sweep(now, UDP_FLOW_IDLE);
+                if let Some((memory, probe)) = learn.as_mut()
+                    && probe.sample(memory, now, &stats)
+                {
+                    tracing::debug!(
+                        "bud: receive rate to declare now {} B/s, retiring tunnel",
+                        memory.declare()
+                    );
+                    t.retired.store(true, Ordering::Release);
+                    // Nothing more to learn here: what it carries now is its own business.
+                    learn = None;
+                }
             }
         }
     });

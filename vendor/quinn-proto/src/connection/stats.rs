@@ -158,6 +158,9 @@ pub struct PathStats {
     pub black_holes_detected: u64,
     /// Largest UDP payload size the path currently supports
     pub current_mtu: u16,
+    /// Concord: 1-RTT packet numbers the peer skipped past that have not arrived since, an
+    /// estimate of the packets the path lost towards this endpoint
+    pub rx_gaps: u64,
 }
 
 /// Connection statistics

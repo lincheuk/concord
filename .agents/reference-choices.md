@@ -1614,9 +1614,12 @@ each row's value to the code.
 | `proxy::bud::hop::DEFAULT_HOP_INTERVAL_MAX` | 36 s | B | `rose-bud` `src/hop.rs:58` sets default hop interval upper bound `36 s`; same value. |
 | `proxy::bud::hop::DEFAULT_HOP_INTERVAL_MIN` | 24 s | B | `rose-bud` `src/hop.rs:58` sets default hop interval lower bound `24 s`; same value. |
 | `proxy::bud::hop::DEFAULT_SILENCE` | 2 s | B | `rose-bud` `src/hop.rs:59` sets default silence threshold `2 s`; same value. |
+| `proxy::bud::hop::FIRST_FLIGHT_SILENCE` | 600 ms | C | Two first-flight retransmission timers: with the initial round-trip estimate of 100 ms (`proxy::bud::client::INITIAL_RTT`, `rose-bud` `PROTOCOL.md:1912`) quinn retransmits a first flight after `100 + 4 * 50 = 300 ms` (`vendor/quinn-proto/src/connection/paths.rs:376,406-407`), so at 600 ms both the flight and its first retransmission had a full timer to be answered on this port. |
 | `proxy::bud::hop::HOP_PROBE_BURST` | 2 | B | `rose-bud` `src/congestion.rs:735` sends `KICK_PACKETS = 2` probes on hop switches; same value. |
 | `proxy::bud::hop::HOP_PROBE_INTERVAL` | 250 ms | B | `rose-bud` `src/congestion.rs:739` uses `KICK_INTERVAL = 250 ms` between hop probe bursts; same value. |
 | `proxy::bud::hop::UNANSWERED_DATAGRAMS` | 3 | B | `rose-bud` `src/hop.rs:33` declares a port dead after `UNANSWERED_DATAGRAMS = 3`; same value. |
+| `proxy::bud::rate::FULL_BANDWIDTH_GROWTH` | 1.25 | B | `rose-bud` `src/bbr.rs:171` (`FULL_BANDWIDTH_GROWTH = 1.25`): BBR treats bandwidth within this factor of its target as the target being the limit; same factor for goodput against a declared rate. |
+| `proxy::bud::rate::STARTUP_GAIN` | 2.0 | B | `rose-bud` `src/bbr.rs:161` (`STARTUP_GAIN = 2.0`) for a path whose bandwidth is not known yet; `rose-bud` `src/congestion.rs:67-71` measures Brutal with a rate declared at twice what the path carries (half the packets lost) keeping its connections. |
 | `proxy::bud::session::ZERO_RTT_MAX_BIDI_STREAMS` | 64 | B | `rose-bud` `src/config.rs:36` (`ZERO_RTT_MAX_BIDI_STREAMS = 64`, `PROTOCOL.md:385`); same value. |
 | `proxy::bud::session::ZERO_RTT_MAX_DATA` | 1048576 | B | `rose-bud` `src/config.rs:22` (`ZERO_RTT_MAX_DATA = 1 << 20`, `PROTOCOL.md:385`); same value. |
 | `proxy::bud::session::ZERO_RTT_MAX_DATAGRAM_FRAME` | 1200 | B | `rose-bud` `src/config.rs:38` (`ZERO_RTT_MAX_DATAGRAM_FRAME = 1200`, `PROTOCOL.md:385`); same value. |

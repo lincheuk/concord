@@ -2060,6 +2060,15 @@ impl Connection {
         }
         let space = &mut self.spaces[space_id];
         space.pending_acks.insert_one(packet, now);
+        // Concord: numbers skipped by a 1-RTT packet count as missing until they arrive late, an
+        // estimate of what the path lost on the way in (`PathStats::rx_gaps`).
+        if space_id == SpaceId::Data && space.rx_packet > 0 {
+            if packet > space.rx_packet {
+                self.stats.path.rx_gaps += packet - space.rx_packet - 1;
+            } else if packet < space.rx_packet {
+                self.stats.path.rx_gaps = self.stats.path.rx_gaps.saturating_sub(1);
+            }
+        }
         if packet >= space.rx_packet {
             space.rx_packet = packet;
             // Update outgoing spin bit, inverting iff we're the client

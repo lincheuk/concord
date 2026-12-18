@@ -7,6 +7,7 @@ mod h3_codec;
 mod hop;
 mod mask;
 mod packet;
+mod rate;
 mod session;
 mod socket;
 mod stream;
@@ -35,6 +36,7 @@ use tokio::sync::mpsc;
 use self::client::{BudTunnel, Connector};
 use self::config::BudConfig;
 use self::hop::HopMemory;
+use self::rate::RateMemory;
 use self::stream::{open_early_fast, read_connect_response, wrap_ready_stream};
 use self::udp_session::BudPackets;
 use self::wire::encode_tcp_request;
@@ -50,6 +52,7 @@ pub(crate) struct Bud {
     egress: Egress,
     tasks: Tasks,
     hop_memory: Arc<HopMemory>,
+    rate_memory: Arc<RateMemory>,
     slot: SessionSlot<BudTunnel>,
     next_session_id: AtomicU64,
 }
@@ -62,6 +65,7 @@ impl Bud {
             egress: &self.egress,
             tasks: &self.tasks,
             hop_memory: &self.hop_memory,
+            rate_memory: &self.rate_memory,
         };
         if self.egress.via().is_some() {
             let remote =
@@ -197,6 +201,7 @@ pub(crate) fn build(
         egress,
         tasks: ctx.tasks.clone(),
         hop_memory: Arc::new(HopMemory::default()),
+        rate_memory: Arc::new(RateMemory::default()),
         slot: SessionSlot::default(),
         next_session_id: AtomicU64::new(1),
     }))
