@@ -1577,6 +1577,7 @@ each row's value to the code.
 | `proxy::bud::client::INITIAL_RTT` | 100 ms | B | `rose-bud` `src/config.rs:157` sets `initial_rtt` to `100 ms`; same value. |
 | `proxy::bud::client::KEEP_ALIVE_MIN` | 15 s | B | `rose-bud` `src/client.rs:138` starts random keep-alive period at `15 s`; same value. |
 | `proxy::bud::client::KEEP_ALIVE_RANGE_MS` | 10001 | B | `rose-bud` `src/client.rs:138` and `src/client.rs:1211` pick randomly in `[15 s, 25 s]` inclusive (`10001` ms span); same span. |
+| `proxy::bud::client::LOSS_FAST_TICK` | 250 ms | C | Sub-second downlink loss polling cadence for undeclared BBR tunnels (`crates/proxy/src/bud/client.rs::spawn_maintenance`), letting `LossGate` retire a lossy cold-start tunnel as soon as `AUTO_MIN_SAMPLES = 50` packets arrive instead of waiting 2-3 s. |
 | `proxy::bud::client::LOSS_GATE_INTERVAL` | 1 s | B | `rose-bud` `src/udp.rs:488` re-evaluates QUIC auto-blocking loss statistics once per `1 s`; same interval. |
 | `proxy::bud::client::MAINT_HOP_TICK` | 100 ms | B | `rose-bud` `src/client.rs:785` ticks port-hop arrival maintenance every `100 ms`; same value. |
 | `proxy::bud::client::MAINT_IDLE_TICK` | 1 s | C | 1-second sweep cadence for UDP flow idle eviction at `UDP_FLOW_IDLE = 60 s` (`crates/proxy/src/bud/client.rs:52`, matching `rose-bud` `src/client.rs:37`). |
@@ -1620,7 +1621,10 @@ each row's value to the code.
 | `proxy::bud::hop::HOP_PROBE_BURST` | 2 | B | `rose-bud` `src/congestion.rs:735` sends `KICK_PACKETS = 2` probes on hop switches; same value. |
 | `proxy::bud::hop::HOP_PROBE_INTERVAL` | 250 ms | B | `rose-bud` `src/congestion.rs:739` uses `KICK_INTERVAL = 250 ms` between hop probe bursts; same value. |
 | `proxy::bud::hop::UNANSWERED_DATAGRAMS` | 3 | B | `rose-bud` `src/hop.rs:33` declares a port dead after `UNANSWERED_DATAGRAMS = 3`; same value. |
+| `proxy::bud::rate::APP_LIMITED_FRACTION` | 0.25 | C | Below one quarter of the deliverable Brutal rate (`crates/proxy/src/bud/rate.rs::RateProbe`), traffic is strictly below half of the settled capacity (`best = declared / STARTUP_GAIN`) so downlink packet loss reflects the path rather than Brutal over-sending and refreshes the lossy hold. |
 | `proxy::bud::rate::FULL_BANDWIDTH_GROWTH` | 1.25 | B | `rose-bud` `src/bbr.rs:171` (`FULL_BANDWIDTH_GROWTH = 1.25`): BBR treats bandwidth within this factor of its target as the target being the limit; same factor for goodput against a declared rate. |
+| `proxy::bud::rate::INITIAL_LOSSY_GOODPUT` | 8000000 | C | Initial goodput floor (`8 MB/s`, declaring `16 MB/s` = 128 Mbps with `STARTUP_GAIN = 2.0` and sizing the stream receive window to `16 MiB`, matching `DEFAULT_STREAM_WINDOW`) seeded when a cold BBR tunnel enters lossy (`crates/proxy/src/bud/rate.rs::RateMemory`); avoids multiplying BBR's collapsed throughput on random-loss links while `settle` lowers slower paths below the floor. |
+| `proxy::bud::rate::RAMP_GAIN` | 4.0 | C | Step-up multiplier when a declared Brutal tunnel saturates its declaration (`crates/proxy/src/bud/rate.rs::RateProbe`): reaches 1 Gbps (`256 MB/s` declared) in two jumps from `INITIAL_LOSSY_GOODPUT` instead of nine. |
 | `proxy::bud::rate::STARTUP_GAIN` | 2.0 | B | `rose-bud` `src/bbr.rs:161` (`STARTUP_GAIN = 2.0`) for a path whose bandwidth is not known yet; `rose-bud` `src/congestion.rs:67-71` measures Brutal with a rate declared at twice what the path carries (half the packets lost) keeping its connections. |
 | `proxy::bud::session::ZERO_RTT_MAX_BIDI_STREAMS` | 64 | B | `rose-bud` `src/config.rs:36` (`ZERO_RTT_MAX_BIDI_STREAMS = 64`, `PROTOCOL.md:385`); same value. |
 | `proxy::bud::session::ZERO_RTT_MAX_DATA` | 1048576 | B | `rose-bud` `src/config.rs:22` (`ZERO_RTT_MAX_DATA = 1 << 20`, `PROTOCOL.md:385`); same value. |

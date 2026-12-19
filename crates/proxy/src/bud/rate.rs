@@ -19,15 +19,25 @@ use std::time::Instant;
 
 use super::congestion::{HISTORY_SECS, MAX_SERVER_DECLARED_RATE, MIN_ACK_RATE, MIN_BRUTAL_RATE};
 use super::hop::AVOID_TIME;
-use super::wire::{AUTO_MIN_HOLD, LossGate};
+use super::wire::{AUTO_ENTER_LOSS, AUTO_MIN_HOLD, AUTO_MIN_SAMPLES, LossGate};
 use crate::util::lock;
 
-/// The declaration over the best recent goodput, and the step up from a declaration the path
-/// carried in full: BBR's Startup gain.
+/// The declaration over the best recent goodput: BBR's Startup gain, and what Rose's Brutal
+/// survives with half of its packets lost.
 const STARTUP_GAIN: f64 = 2.0;
+/// Step up factor when a declared Brutal tunnel saturates its declaration: reaches gigabit
+/// lines in two hops from the initial floor instead of nine.
+const RAMP_GAIN: f64 = 4.0;
 /// Goodput within this factor of the declaration means the declaration, not the path, was the
 /// limit: BBR's full-bandwidth growth.
 const FULL_BANDWIDTH_GROWTH: f64 = 1.25;
+/// Initial goodput floor (8 MB/s -> 16 MB/s = 128 Mbps declared) when a cold BBR tunnel
+/// detects loss: BBR collapses under random loss, so multiplying its collapsed throughput by 2
+/// would otherwise stall ramp-up for ~30 s.
+const INITIAL_LOSSY_GOODPUT: u64 = 8_000_000;
+/// Below this fraction of deliverable rate a Brutal tunnel is app-limited rather than
+/// over-sending the path, so downlink loss still reflects the path and refreshes the hold.
+const APP_LIMITED_FRACTION: f64 = 0.25;
 
 fn clamp(rate: f64) -> u64 {
     (rate as u64).clamp(MIN_BRUTAL_RATE, MAX_SERVER_DECLARED_RATE)
@@ -41,6 +51,9 @@ struct State {
     /// The fraction of the downlink's packets lost under BBR when it was judged lossy: the
     /// path's own loss, which BBR at its collapsed rate does not add to.
     path_loss: f64,
+    /// Set once `settle` measured a real path ceiling below [`INITIAL_LOSSY_GOODPUT`], so a
+    /// slow link does not bounce back up to the cold-start floor on re-entry.
+    settled: bool,
 }
 
 impl State {
@@ -89,6 +102,9 @@ impl RateMemory {
         if rate >= st.best(now) {
             st.best = rate;
             st.best_at = Some(now);
+            if rate >= INITIAL_LOSSY_GOODPUT as f64 {
+                st.settled = false;
+            }
         }
     }
 
@@ -97,12 +113,25 @@ impl RateMemory {
         let mut st = lock(&self.state);
         st.best = rate;
         st.best_at = Some(now);
+        st.settled = true;
     }
 
     fn note_lossy(&self, now: Instant, path_loss: f64) {
         let mut st = lock(&self.state);
         st.lossy_at = Some(now);
         st.path_loss = path_loss;
+        if !st.settled && st.best(now) < INITIAL_LOSSY_GOODPUT as f64 {
+            st.best = INITIAL_LOSSY_GOODPUT as f64;
+            st.best_at = Some(now);
+        }
+    }
+
+    /// Extends an active lossy verdict when app-limited Brutal traffic still sees path loss.
+    fn refresh_lossy(&self, now: Instant) {
+        let mut st = lock(&self.state);
+        if st.lossy(now) {
+            st.lossy_at = Some(now);
+        }
     }
 
     /// What a Brutal server sending at `declared` gets through the path's own loss: it
@@ -145,6 +174,52 @@ impl RateProbe {
         }
     }
 
+    /// Whether this tunnel declared nothing (BBR) and is probing downlink packet loss.
+    pub(crate) fn is_probing_loss(&self) -> bool {
+        self.declared == 0
+    }
+
+    /// Sub-second downlink loss check for an undeclared (BBR) tunnel; true when loss crossed
+    /// [`LossGate`] and the tunnel should retire immediately to Brutal.
+    pub(crate) fn sample_loss(
+        &mut self,
+        memory: &RateMemory,
+        now: Instant,
+        stats: &quinn::ConnectionStats,
+    ) -> bool {
+        self.sample_loss_counts(memory, now, stats.udp_rx.datagrams, stats.path.rx_gaps)
+    }
+
+    fn sample_loss_counts(
+        &mut self,
+        memory: &RateMemory,
+        now: Instant,
+        datagrams: u64,
+        gaps: u64,
+    ) -> bool {
+        if self.declared != 0 {
+            return false;
+        }
+        let received = datagrams.saturating_sub(self.prev_datagrams);
+        let missing = gaps.saturating_sub(self.prev_gaps);
+        self.prev_datagrams = datagrams;
+        self.prev_gaps = gaps;
+        // Under BBR the losses are the path's own; under Brutal they include the excess
+        // the server was told to send, so only a tunnel that declared nothing enters lossy.
+        self.received = self.received.saturating_add(received);
+        self.missing = self.missing.saturating_add(missing);
+        if self.gate.update(received + missing, missing, now) {
+            let total = self.received.saturating_add(self.missing);
+            let path_loss = if total > 0 {
+                self.missing as f64 / total as f64
+            } else {
+                0.0
+            };
+            memory.note_lossy(now, path_loss);
+        }
+        memory.target(now) > 0
+    }
+
     /// Feeds the connection's counters; true when the tunnel should be retired so that new
     /// streams get one declaring the new target.
     pub(crate) fn sample(
@@ -175,45 +250,69 @@ impl RateProbe {
             return false;
         }
         let rate = bytes.saturating_sub(self.prev_bytes) as f64 / secs;
-        let received = datagrams.saturating_sub(self.prev_datagrams);
-        let missing = gaps.saturating_sub(self.prev_gaps);
         self.prev_at = now;
         self.prev_bytes = bytes;
+
+        if self.declared == 0 {
+            let retire = self.sample_loss_counts(memory, now, datagrams, gaps);
+            if let Some(prev) = self.prev_rate.replace(rate) {
+                let smooth = (prev + rate) / 2.0;
+                memory.note_goodput(now, smooth);
+            }
+            return retire;
+        }
+
+        let received = datagrams.saturating_sub(self.prev_datagrams);
+        let missing = gaps.saturating_sub(self.prev_gaps);
         self.prev_datagrams = datagrams;
         self.prev_gaps = gaps;
-        // Two seconds smooth what a pacer and delayed acknowledgements make bursty.
+
+        let declared = self.declared as f64;
+        let deliverable = memory.deliverable(declared);
+        // If even the first second saturates the declaration, step up immediately without
+        // waiting for a second sample to smooth.
         let Some(prev) = self.prev_rate.replace(rate) else {
+            if rate * FULL_BANDWIDTH_GROWTH >= deliverable {
+                memory.note_goodput(now, declared * (RAMP_GAIN / STARTUP_GAIN));
+                let target = memory.target(now);
+                return target == 0 || target as f64 >= declared * STARTUP_GAIN;
+            }
             return false;
         };
+
         let smooth = (prev + rate) / 2.0;
         memory.note_goodput(now, smooth);
 
-        if self.declared == 0 {
-            // Under BBR the losses are the path's own; under Brutal they include the excess
-            // the server was told to send, so only a tunnel that declared nothing judges.
-            self.received += received;
-            self.missing += missing;
-            if self.gate.update(received + missing, missing, now) {
-                let path_loss = self.missing as f64 / (self.received + self.missing) as f64;
-                memory.note_lossy(now, path_loss);
-            }
-            return memory.target(now) > 0;
-        }
-
-        let declared = self.declared as f64;
-        if smooth * FULL_BANDWIDTH_GROWTH >= memory.deliverable(declared) {
+        if smooth * FULL_BANDWIDTH_GROWTH >= deliverable {
             // The path carried what was declared, less its own loss, and may carry more.
-            memory.note_goodput(now, declared);
-        } else if smooth >= MIN_BRUTAL_RATE as f64 {
-            self.busy += 1;
-            self.peak = self.peak.max(smooth);
-            if self.busy >= HISTORY_SECS
-                && self.peak * STARTUP_GAIN * FULL_BANDWIDTH_GROWTH < memory.deliverable(declared)
-            {
-                // The server sent at the declared rate for seconds and the path delivered
-                // well under half of it: declare twice what it delivered.
-                memory.settle(now, self.peak);
-                return true;
+            memory.note_goodput(now, declared * (RAMP_GAIN / STARTUP_GAIN));
+        } else {
+            // While clearly below the declared capacity (app-limited, not over-sending),
+            // fresh downlink loss still comes from the path and refreshes the hold.
+            if smooth < deliverable * APP_LIMITED_FRACTION {
+                self.received = self.received.saturating_add(received);
+                self.missing = self.missing.saturating_add(missing);
+                let total = self.received.saturating_add(self.missing);
+                if total >= AUTO_MIN_SAMPLES {
+                    let loss = self.missing as f64 / total as f64;
+                    self.received = 0;
+                    self.missing = 0;
+                    if loss >= AUTO_ENTER_LOSS {
+                        memory.refresh_lossy(now);
+                    }
+                }
+            }
+            if smooth >= MIN_BRUTAL_RATE as f64 {
+                self.busy += 1;
+                self.peak = self.peak.max(smooth);
+                if self.busy >= HISTORY_SECS
+                    && self.peak * STARTUP_GAIN * FULL_BANDWIDTH_GROWTH < deliverable
+                {
+                    // The server sent at the declared rate for seconds and the path delivered
+                    // well under half of it: declare twice what it delivered.
+                    memory.settle(now, self.peak);
+                    return true;
+                }
             }
         }
         let target = memory.target(now);
@@ -285,23 +384,33 @@ mod tests {
     }
 
     #[test]
-    fn lossy_path_declares_twice_the_best_goodput() {
+    fn sub_second_loss_triggers_retirement_at_initial_floor() {
         let m = RateMemory::default();
         let mut f = Feed::new();
         let mut p = f.probe(&m);
-        assert!(f.run(&mut p, &m, 1_000_000, 0.05, 3));
-        assert_eq!(m.target(f.at), 2_000_000);
+        f.at += Duration::from_millis(250);
+        f.datagrams += 45;
+        f.gaps += 15;
+        assert!(p.sample_loss_counts(&m, f.at, f.datagrams, f.gaps));
+        assert_eq!(m.target(f.at), INITIAL_LOSSY_GOODPUT * 2);
     }
 
     #[test]
-    fn saturated_declaration_steps_up() {
+    fn saturated_declaration_ramps_fourfold_in_one_second() {
         let m = RateMemory::default();
         let mut f = Feed::new();
         let mut p = f.probe(&m);
-        f.run(&mut p, &m, 1_000_000, 0.05, 3);
+        assert!(f.run(&mut p, &m, 1_000_000, 0.05, 1));
+        assert_eq!(m.target(f.at), 16_000_000);
+
+        // One saturated second at 16 MB/s steps straight to 64 MB/s, then 256 MB/s.
         let mut q = f.probe(&m);
-        assert!(f.run(&mut q, &m, 1_900_000, 0.3, 3));
-        assert_eq!(m.target(f.at), 4_000_000);
+        assert!(f.run(&mut q, &m, 15_000_000, 0.05, 1));
+        assert_eq!(m.target(f.at), 64_000_000);
+
+        let mut r = f.probe(&m);
+        assert!(f.run(&mut r, &m, 60_000_000, 0.05, 1));
+        assert_eq!(m.target(f.at), 256_000_000);
     }
 
     #[test]
@@ -309,12 +418,12 @@ mod tests {
         let m = RateMemory::default();
         let mut f = Feed::new();
         let mut p = f.probe(&m);
-        assert!(f.run(&mut p, &m, 100_000, 0.4, 3));
-        assert_eq!(m.target(f.at), 200_000);
-        // Brutal gets 1.25 x 60 % = 75 % of the declaration through 40 % path loss.
+        assert!(f.run(&mut p, &m, 100_000, 0.4, 1));
+        assert_eq!(m.target(f.at), 16_000_000);
+        // Brutal gets 1.25 x 60 % = 75 % of the declaration through 40 % path loss (12 MB/s).
         let mut q = f.probe(&m);
-        assert!(f.run(&mut q, &m, 150_000, 0.4, 3));
-        assert_eq!(m.target(f.at), 400_000);
+        assert!(f.run(&mut q, &m, 12_000_000, 0.4, 1));
+        assert_eq!(m.target(f.at), 64_000_000);
     }
 
     #[test]
@@ -322,24 +431,63 @@ mod tests {
         let m = RateMemory::default();
         let mut f = Feed::new();
         let mut p = f.probe(&m);
-        f.run(&mut p, &m, 2_000_000, 0.05, 3);
-        // Declared 4 MB/s; the path carries 2 MB/s and Brutal gets 45 % of the declaration through.
+        f.run(&mut p, &m, 20_000_000, 0.05, 3);
+        // Declared 40 MB/s; the path carries 18 MB/s (45 % of the declaration).
         let mut q = f.probe(&m);
-        assert!(!f.run(&mut q, &m, 1_800_000, 0.5, 20));
-        // The remembered 2 MB/s only decays (a half-life of ten minutes) and is not lowered.
+        assert!(!f.run(&mut q, &m, 18_000_000, 0.5, 20));
+        // The remembered 20 MB/s only decays (a half-life of ten minutes) and is not lowered.
         let target = m.target(f.at);
-        assert!((3_800_000..=4_000_000).contains(&target), "{target}");
+        assert!((38_000_000..=40_000_000).contains(&target), "{target}");
     }
 
     #[test]
-    fn shrunken_path_lowers_the_declaration() {
+    fn slow_lossy_path_settles_below_floor_and_stays_settled() {
         let m = RateMemory::default();
         let mut f = Feed::new();
         let mut p = f.probe(&m);
-        f.run(&mut p, &m, 5_000_000, 0.05, 3);
+        assert!(f.run(&mut p, &m, 1_000_000, 0.05, 1));
+        assert_eq!(m.target(f.at), 16_000_000);
+
         let mut q = f.probe(&m);
         assert!(f.run(&mut q, &m, 1_000_000, 0.8, 10));
         assert_eq!(m.target(f.at), 2_000_000);
+
+        // After idle expiry, re-entering lossy on a known slow path does not jump back to 16 MB/s.
+        f.at += AUTO_MIN_HOLD;
+        assert_eq!(m.target(f.at), 0);
+        let mut r = f.probe(&m);
+        assert!(f.run(&mut r, &m, 1_000_000, 0.1, 1));
+        assert!(
+            m.target(f.at) <= 2_000_000,
+            "target bounced to {}",
+            m.target(f.at)
+        );
+        assert!(f.run(&mut r, &m, 1_000_000, 0.1, 1));
+        assert_eq!(m.target(f.at), 2_000_000);
+    }
+
+    #[test]
+    fn app_limited_loss_refreshes_hold_while_clean_traffic_expires() {
+        let m = RateMemory::default();
+        let mut f = Feed::new();
+        let mut p = f.probe(&m);
+        assert!(f.run(&mut p, &m, 1_000_000, 0.1, 1));
+        assert_eq!(m.target(f.at), 16_000_000);
+
+        // Light app-limited traffic (< 25 % of deliverable) with ongoing 10 % loss refreshes hold.
+        let mut q = f.probe(&m);
+        f.at += AUTO_MIN_HOLD - Duration::from_secs(10);
+        q.prev_at = f.at;
+        let _ = f.run(&mut q, &m, 200_000, 0.1, 2);
+        f.at += Duration::from_secs(20);
+        assert!(m.target(f.at) > 0, "lossy hold should have been refreshed");
+
+        // Clean app-limited traffic does not refresh the hold, so it expires after AUTO_MIN_HOLD.
+        f.at += AUTO_MIN_HOLD - Duration::from_secs(30);
+        q.prev_at = f.at;
+        let _ = f.run(&mut q, &m, 200_000, 0.001, 2);
+        f.at += Duration::from_secs(40);
+        assert_eq!(m.target(f.at), 0);
     }
 
     #[test]
@@ -347,12 +495,12 @@ mod tests {
         let m = RateMemory::default();
         let mut f = Feed::new();
         let mut p = f.probe(&m);
-        f.run(&mut p, &m, 1_000_000, 0.05, 3);
+        assert!(f.run(&mut p, &m, 10_000_000, 0.05, 3));
         let mut q = f.probe(&m);
-        assert!(!f.run(&mut q, &m, 1_000_000, 0.5, 60));
+        assert!(!f.run(&mut q, &m, 10_000_000, 0.5, 60));
         f.at += AUTO_MIN_HOLD;
         assert_eq!(m.target(f.at), 0);
-        assert!(f.run(&mut q, &m, 1_000_000, 0.5, 1));
+        assert!(f.run(&mut q, &m, 10_000_000, 0.5, 1));
     }
 
     #[test]

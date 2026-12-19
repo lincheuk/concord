@@ -55,6 +55,7 @@ const INITIAL_MTU: u16 = 1232;
 const WATCHDOG_DEAD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAINT_HOP_TICK: Duration = Duration::from_millis(100);
 const MAINT_IDLE_TICK: Duration = Duration::from_secs(1);
+const LOSS_FAST_TICK: Duration = Duration::from_millis(250);
 const LOSS_GATE_INTERVAL: Duration = Duration::from_secs(1);
 const UDP_FLOW_IDLE: Duration = Duration::from_secs(60);
 
@@ -627,6 +628,55 @@ fn spawn_datagram_reader(tasks: &Tasks, tunnel: &Arc<BudTunnel>) {
     });
 }
 
+struct HopProbeState {
+    prev_gen: u64,
+    ack_base: u64,
+    active: bool,
+    probes_sent: u64,
+    probe_at: Option<Instant>,
+}
+
+impl HopProbeState {
+    fn new(hop_shared: Option<&Arc<HopShared>>) -> Self {
+        Self {
+            prev_gen: hop_shared.map_or(0, |h| h.generation()),
+            ack_base: 0,
+            active: false,
+            probes_sent: 0,
+            probe_at: None,
+        }
+    }
+
+    fn tick(&mut self, conn: &quinn::Connection, hop: &HopShared, now: Instant) {
+        let cur_gen = hop.generation();
+        if cur_gen != self.prev_gen {
+            self.prev_gen = cur_gen;
+            self.ack_base = hop.acked_count();
+            self.active = true;
+            self.probes_sent = 1;
+            self.probe_at = Some(now);
+            hop.grant_probe_budget();
+            let _ = conn.send_datagram(probe_datagram());
+        } else if self.active {
+            if hop.acked_count() != self.ack_base {
+                self.active = false;
+            } else if let Some(at) = self.probe_at
+                && now.saturating_duration_since(at) >= HOP_PROBE_INTERVAL
+            {
+                if self.probes_sent >= HOP_PROBE_BURST {
+                    hop.ask_leave(cur_gen);
+                    self.active = false;
+                } else {
+                    self.probes_sent += 1;
+                    self.probe_at = Some(now);
+                    hop.grant_probe_budget();
+                    let _ = conn.send_datagram(probe_datagram());
+                }
+            }
+        }
+    }
+}
+
 fn spawn_maintenance(
     tasks: &Tasks,
     tunnel: &Arc<BudTunnel>,
@@ -634,13 +684,19 @@ fn spawn_maintenance(
     mut learn: Option<(Arc<RateMemory>, RateProbe)>,
 ) {
     let weak = Arc::downgrade(tunnel);
+    let fast_loss_only =
+        hop_shared.is_none() && learn.as_ref().is_some_and(|(_, p)| p.is_probing_loss());
     let tick = if hop_shared.is_some() {
         MAINT_HOP_TICK
+    } else if fast_loss_only {
+        LOSS_FAST_TICK
     } else {
         MAINT_IDLE_TICK
     };
     tasks.spawn(async move {
         let mut ticker = tokio::time::interval(tick);
+        let mut fast_loss_tick = fast_loss_only;
+        let mut last_loss_check = Instant::now();
         let mut last_1s = Instant::now();
         let mut last_tx_dg = 0u64;
         let mut last_rx_dg = 0u64;
@@ -650,11 +706,7 @@ fn spawn_maintenance(
         let mut prev_sent_pkts = 0u64;
         let mut prev_lost_pkts = 0u64;
         let mut loss_gate = LossGate::new();
-        let mut prev_gen = hop_shared.as_ref().map_or(0, |h| h.generation());
-        let mut hop_ack_base = 0u64;
-        let mut hop_active = false;
-        let mut hop_probes_sent = 0u64;
-        let mut hop_probe_at: Option<Instant> = None;
+        let mut hop_probes = HopProbeState::new(hop_shared.as_ref());
 
         loop {
             ticker.tick().await;
@@ -667,30 +719,24 @@ fn spawn_maintenance(
             }
             let now = Instant::now();
             if let Some(hop) = &hop_shared {
-                let cur_gen = hop.generation();
-                if cur_gen != prev_gen {
-                    prev_gen = cur_gen;
-                    hop_ack_base = hop.acked_count();
-                    hop_active = true;
-                    hop_probes_sent = 1;
-                    hop_probe_at = Some(now);
-                    hop.grant_probe_budget();
-                    let _ = t.conn.send_datagram(probe_datagram());
-                } else if hop_active {
-                    if hop.acked_count() != hop_ack_base {
-                        hop_active = false;
-                    } else if hop_probe_at
-                        .is_some_and(|at| now.saturating_duration_since(at) >= HOP_PROBE_INTERVAL)
-                    {
-                        if hop_probes_sent >= HOP_PROBE_BURST {
-                            hop.ask_leave(cur_gen);
-                            hop_active = false;
-                        } else {
-                            hop_probes_sent += 1;
-                            hop_probe_at = Some(now);
-                            hop.grant_probe_budget();
-                            let _ = t.conn.send_datagram(probe_datagram());
-                        }
+                hop_probes.tick(&t.conn, hop, now);
+            }
+            if let Some((memory, probe)) = learn.as_mut()
+                && probe.is_probing_loss()
+                && now.saturating_duration_since(last_loss_check) >= LOSS_FAST_TICK
+            {
+                last_loss_check = now;
+                let stats = t.conn.stats();
+                if probe.sample_loss(memory, now, &stats) {
+                    tracing::debug!(
+                        "bud: downlink loss detected, declaring {} B/s, retiring tunnel",
+                        memory.declare()
+                    );
+                    t.retired.store(true, Ordering::Release);
+                    learn = None;
+                    if fast_loss_tick {
+                        ticker = tokio::time::interval(MAINT_IDLE_TICK);
+                        fast_loss_tick = false;
                     }
                 }
             }

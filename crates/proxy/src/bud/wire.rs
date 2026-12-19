@@ -39,8 +39,8 @@ pub(crate) const MIN_INITIAL_DATAGRAM: usize = 1200;
 const QUIC_V1: u32 = 0x0000_0001;
 const QUIC_V2: u32 = 0x6b33_43cf;
 const QUIC_MIN_INITIAL_LENGTH: u64 = 18;
-const AUTO_MIN_SAMPLES: u64 = 50;
-const AUTO_ENTER_LOSS: f64 = 0.02;
+pub(crate) const AUTO_MIN_SAMPLES: u64 = 50;
+pub(crate) const AUTO_ENTER_LOSS: f64 = 0.02;
 const AUTO_EXIT_LOSS: f64 = 0.005;
 pub(crate) const AUTO_MIN_HOLD: Duration = Duration::from_secs(300);
 
