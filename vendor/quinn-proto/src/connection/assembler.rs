@@ -98,13 +98,25 @@ impl Assembler {
         }
     }
 
+    /// Concord: the bound on distinct spans grows with the span the stream's flow control let
+    /// the peer open. Random loss leaves a gap per lost packet across everything in flight, so
+    /// a fixed count killed fast lossy streams; one chunk per `MIN_CHUNK_SPAN` bytes still
+    /// bounds what tiny gapped frames cost against the receive window.
+    fn max_chunks(&self) -> usize {
+        let span = self.end.saturating_sub(self.bytes_read) / MIN_CHUNK_SPAN;
+        MAX_CHUNKS.max(usize::try_from(span).unwrap_or(usize::MAX))
+    }
+
     /// Copy fragmented chunk data to new chunks backed by a single buffer
     ///
     /// This makes sure we're not unnecessarily holding on to many larger allocations.
     /// We merge contiguous chunks in the process of doing so.
     fn defragment(&mut self) {
         // Chunks smaller than min_chunk_size are merged regardless of fragmentation
-        let min_chunk_size = max(self.buffered.div_ceil(MAX_CHUNKS), MIN_RETAINED_CHUNK_SIZE);
+        let min_chunk_size = max(
+            self.buffered.div_ceil(self.max_chunks()),
+            MIN_RETAINED_CHUNK_SIZE,
+        );
         let new = BinaryHeap::with_capacity(self.data.len());
         let old = mem::replace(&mut self.data, new);
         let mut buffers = old.into_sorted_vec();
@@ -212,11 +224,14 @@ impl Assembler {
         // buffered data. The constants are chosen somewhat arbitrarily and try to
         // balance between defragmentation overhead and over-allocation.
         let threshold = 32768.max(buffered * 3 / 2);
+        let max_chunks = self.max_chunks();
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
-        if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
+        if over_allocation > threshold
+            || self.data.len() > COMPACT_THRESHOLD.max(max_chunks.saturating_mul(2))
+        {
             self.defragment();
             // ngtcp2 uses a threshold of 4000 -- try to be a little more conservative?
-            if self.data.len() > MAX_CHUNKS {
+            if self.data.len() > max_chunks {
                 return Err(TooManyChunks);
             }
         }
@@ -360,6 +375,12 @@ pub(crate) struct TooManyChunks;
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
 const MAX_CHUNKS: usize = 1024;
+
+/// Concord: stream bytes per chunk past which the bound on distinct spans grows
+///
+/// Below a 1200-byte QUIC datagram, so random loss of whole packets (a span of data and a gap
+/// at least a packet each) always fits.
+const MIN_CHUNK_SPAN: u64 = 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -784,6 +805,43 @@ mod test {
             max_len > MAX_CHUNKS,
             "buffer compacted on every frame (max observed len {max_len})"
         );
+    }
+
+    #[test]
+    fn lossy_stream_gaps_scale_with_the_open_span() {
+        // Every other 1200-byte packet lost across 16 MiB: about 7000 distinct spans, all
+        // legitimate, with offset 0 withheld so nothing drains.
+        const PACKET: u64 = 1200;
+        let mut x = Assembler::new();
+        let data = Bytes::from(vec![0; PACKET as usize]);
+        let mut offset = PACKET;
+        while offset < 16 << 20 {
+            x.insert(offset, data.clone(), PACKET as usize)
+                .expect("packet-sized gaps within the window must not be rejected");
+            offset += 2 * PACKET;
+        }
+        assert!(x.data.len() > MAX_CHUNKS);
+    }
+
+    #[test]
+    fn tiny_gapped_frames_stay_bounded_by_the_open_span() {
+        // A far frame opens 64 MiB; tiny gapped frames may hold one chunk per
+        // `MIN_CHUNK_SPAN` of it, and no more.
+        let top = 64u64 << 20;
+        let bound = (top / MIN_CHUNK_SPAN) as usize;
+        let mut x = Assembler::new();
+        x.insert(top, Bytes::from_static(b"x"), 1).unwrap();
+        let mut offset = 1u64;
+        let mut result = Ok(());
+        for _ in 0..(bound * 4) {
+            result = x.insert(offset, Bytes::from_static(b"gap"), 3);
+            if result.is_err() {
+                break;
+            }
+            offset += 4;
+        }
+        assert_matches!(result, Err(TooManyChunks));
+        assert!(x.data.len() <= 2 * (bound + 1) + 1, "{}", x.data.len());
     }
 
     fn next_unordered(x: &mut Assembler) -> Chunk {
