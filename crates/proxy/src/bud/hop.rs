@@ -471,7 +471,7 @@ pub(crate) struct Hop {
     next_scheduled: Option<Instant>,
     unanswered: u32,
     third_at: Option<Instant>,
-    pending_avoid: Option<u16>,
+    pending_avoid: Vec<u16>,
     answered_before: bool,
     /// The server answered (an authenticated Handshake or 1-RTT packet arrived).
     heard: bool,
@@ -500,6 +500,10 @@ impl Hop {
                 && !avoided.contains(&good)
             {
                 return good;
+            }
+            let canonical_port = canonical.port();
+            if config.ports.contains(canonical_port) && !avoided.contains(&canonical_port) {
+                return canonical_port;
             }
             let candidates: Vec<u16> = config
                 .ports
@@ -533,7 +537,7 @@ impl Hop {
             next_scheduled: None,
             unanswered: 0,
             third_at: None,
-            pending_avoid: None,
+            pending_avoid: Vec::new(),
             answered_before: false,
             heard: false,
             finish_acks: None,
@@ -599,11 +603,14 @@ impl Hop {
             self.third_at = None;
             if !self.answered_before {
                 self.answered_before = true;
-                if let Some(port) = self.pending_avoid.take() {
-                    self.memory.avoid(ip, port, now + AVOID_TIME);
+                let current = self.current();
+                for port in self.pending_avoid.drain(..) {
+                    if port != current {
+                        self.memory.avoid(ip, port, now + AVOID_TIME);
+                    }
                 }
-                self.memory.forgive(ip, self.current());
-                self.memory.note_good(ip, self.current());
+                self.memory.forgive(ip, current);
+                self.memory.note_good(ip, current);
             }
         }
         let silence = self.config.silence.map(|configured| {
@@ -655,25 +662,38 @@ impl Hop {
             return None;
         }
         let current = self.current();
+        let canonical = self.shared.canonical.port();
+        if canonical != current
+            && self.shared.ports.contains(canonical)
+            && !self.pending_avoid.contains(&canonical)
+        {
+            return Some(SocketAddr::new(self.shared.canonical.ip(), canonical));
+        }
         let start = rng(len);
         (0..len)
             .map(|i| self.shared.ports.nth((start + i) % len))
-            .find(|port| *port != current)
+            .find(|port| *port != current && !self.pending_avoid.contains(port))
+            .or_else(|| {
+                (0..len)
+                    .map(|i| self.shared.ports.nth((start + i) % len))
+                    .find(|port| *port != current)
+            })
             .map(|port| SocketAddr::new(self.shared.canonical.ip(), port))
     }
 
     pub(crate) fn sent(&mut self, now: Instant, datagrams: u32) {
         let before = self.unanswered;
         self.unanswered = before.saturating_add(datagrams);
-        if before < UNANSWERED_DATAGRAMS && self.unanswered >= UNANSWERED_DATAGRAMS {
+        let threshold = if self.heard { UNANSWERED_DATAGRAMS } else { 1 };
+        if before < threshold && self.unanswered >= threshold {
             self.third_at = Some(now);
         }
     }
 
     fn change(&mut self, now: Instant, dead: bool, rng: &mut dyn FnMut(u32) -> u32) -> bool {
         let current = self.current();
-        if dead {
-            self.pending_avoid = Some(current);
+        if dead && !self.pending_avoid.contains(&current) {
+            self.pending_avoid.push(current);
         }
         let avoided = self.memory.avoided(self.shared.ip, now);
         let mut candidates: Vec<u16> = self
@@ -681,10 +701,13 @@ impl Hop {
             .ports
             .iter()
             .filter(|port| {
-                *port != current && !avoided.contains(port) && self.pending_avoid != Some(*port)
+                *port != current && !avoided.contains(port) && !self.pending_avoid.contains(port)
             })
             .collect();
         if candidates.is_empty() {
+            // Every port was tried without an answer: clear the local shortlist so we
+            // keep cycling without pinning all ports into shared avoidance on an outage.
+            self.pending_avoid.clear();
             candidates = self
                 .config
                 .ports
@@ -699,7 +722,22 @@ impl Hop {
             return false;
         }
         self.answered_before = false;
-        let Some(&next) = candidates.get(rng(candidates.len() as u32) as usize) else {
+        let preferred = if dead {
+            self.memory
+                .good(self.shared.ip)
+                .filter(|port| candidates.contains(port))
+                .or_else(|| {
+                    let canonical = self.shared.canonical.port();
+                    candidates.contains(&canonical).then_some(canonical)
+                })
+        } else {
+            None
+        };
+        let next = if let Some(port) = preferred {
+            port
+        } else if let Some(&port) = candidates.get(rng(candidates.len() as u32) as usize) {
+            port
+        } else {
             return false;
         };
         self.shared.current.store(next, Ordering::Relaxed);
@@ -726,4 +764,120 @@ fn first_flight_only(datagram: &[u8]) -> bool {
         rest = next;
     }
     any
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    fn test_hop(
+        ports: &str,
+        canonical_port: u16,
+        mem: Arc<HopMemory>,
+        now: Instant,
+        rng: &mut dyn FnMut(u32) -> u32,
+    ) -> Hop {
+        let canonical = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), canonical_port);
+        let cfg = HopConfig::new(PortSet::parse(ports).unwrap());
+        let outcome = Arc::new(ClientOutcome::default());
+        Hop::new(canonical, cfg, outcome, mem, now, rng)
+    }
+
+    #[test]
+    fn cold_start_prefers_canonical_port() {
+        let mem = Arc::new(HopMemory::default());
+        let now = Instant::now();
+        // Even when rng picks the last candidate, cold start chooses canonical 443.
+        let hop = test_hop("443,20000-20015", 443, mem, now, &mut |n| {
+            n.saturating_sub(1)
+        });
+        assert_eq!(hop.shared().current_port(), 443);
+    }
+
+    #[test]
+    fn handshake_leaves_dead_port_after_first_datagram_silence() {
+        let mem = Arc::new(HopMemory::default());
+        let start = Instant::now();
+        let mut hop = test_hop("443,20000-20002", 443, mem, start, &mut |_| 0);
+        assert_eq!(hop.shared().current_port(), 443);
+
+        // Single unanswered Initial datagram starts the 600 ms handshake silence timer.
+        hop.sent(start, 1);
+        assert_eq!(
+            hop.destination(start + Duration::from_millis(300), &mut |_| 0)
+                .port(),
+            443
+        );
+        let next = hop
+            .destination(start + FIRST_FLIGHT_SILENCE, &mut |_| 0)
+            .port();
+        assert_ne!(next, 443);
+    }
+
+    #[test]
+    fn multiple_dead_ports_are_all_remembered_and_avoided() {
+        let mem = Arc::new(HopMemory::default());
+        let start = Instant::now();
+        let mut hop = test_hop("443,20000-20002", 20000, mem.clone(), start, &mut |_| 0);
+        assert_eq!(hop.shared().current_port(), 20000);
+
+        // Fail 20000 and 443 in sequence before 20001 finally answers.
+        hop.sent(start, 1);
+        let p2 = hop
+            .destination(start + FIRST_FLIGHT_SILENCE, &mut |_| 0)
+            .port();
+        assert_ne!(p2, 20000);
+
+        hop.sent(start + FIRST_FLIGHT_SILENCE, 1);
+        let p3 = hop
+            .destination(start + FIRST_FLIGHT_SILENCE * 2, &mut |_| 0)
+            .port();
+        assert_ne!(p3, 20000);
+        assert_ne!(p3, p2);
+
+        hop.shared().record_answer(p3);
+        let _ = hop.destination(start + FIRST_FLIGHT_SILENCE * 2, &mut |_| 0);
+        let avoided = mem.avoided(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            start + Duration::from_secs(2),
+        );
+        assert!(avoided.contains(&20000), "avoided={avoided:?}");
+        assert!(avoided.contains(&p2), "avoided={avoided:?}");
+        assert!(!avoided.contains(&p3), "avoided={avoided:?}");
+        assert_eq!(mem.good(IpAddr::V4(Ipv4Addr::LOCALHOST)), Some(p3));
+    }
+
+    #[test]
+    fn dead_port_recovery_falls_back_to_good_port() {
+        let mem = Arc::new(HopMemory::default());
+        let start = Instant::now();
+        let canonical = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let mut cfg = HopConfig::new(PortSet::parse("443,20000-20005").unwrap());
+        cfg.interval = Some((Duration::from_secs(10), Duration::from_secs(10)));
+        let outcome = Arc::new(ClientOutcome::default());
+        outcome.peer_finished.store(true, Ordering::Release);
+        let mut hop = Hop::new(canonical, cfg, outcome, mem.clone(), start, &mut |_| 0);
+
+        // Establish 443 as known-good.
+        hop.shared().record_answer(443);
+        assert_eq!(hop.destination(start, &mut |_| 0).port(), 443);
+        assert_eq!(mem.good(IpAddr::V4(Ipv4Addr::LOCALHOST)), Some(443));
+
+        // Scheduled hop moves to a hop port; when that port is dead, recovery jumps
+        // straight back to 443 instead of gambling on another unverified port.
+        let hopped = hop
+            .destination(start + Duration::from_secs(11), &mut |_| 0)
+            .port();
+        assert_ne!(hopped, 443);
+        let generation = hop.shared().generation();
+        hop.shared().ask_leave(generation);
+        let recovered = hop
+            .destination(start + Duration::from_secs(12), &mut |n| {
+                n.saturating_sub(1)
+            })
+            .port();
+        assert_eq!(recovered, 443);
+    }
 }
