@@ -42,6 +42,12 @@ const DEFAULT_STREAM_WINDOW: u64 = 16 << 20;
 const DEFAULT_CONN_WINDOW: u64 = 128 << 20;
 const DECLARED_RATE_STREAM_WINDOW: u64 = 8 << 20;
 const DECLARED_RATE_CONN_WINDOW: u64 = 20 << 20;
+/// How long a declared tunnel's stream window lasts at the declared rate: on a path losing
+/// packets at random the window holds what arrived past its oldest hole until that hole is
+/// repaired, so a fixed window caps the rate at window / repair time.
+const DECLARED_WINDOW_TIME: Duration = Duration::from_secs(1);
+/// The server's send window (rose-bud `src/config.rs:165`): a larger receive window is never filled.
+const MAX_DECLARED_STREAM_WINDOW: u64 = 64 << 20;
 const SEND_WINDOW: u64 = 64 << 20;
 const DATAGRAM_RECV_BUF: usize = 1_250_000;
 const DATAGRAM_SEND_BUF: usize = 1 << 20;
@@ -128,6 +134,18 @@ fn policy_to_u8(policy: QuicPolicy) -> u8 {
     }
 }
 
+/// Stream and connection receive windows for a tunnel declaring `declared` B/s: what the rate
+/// delivers in [`DECLARED_WINDOW_TIME`], never below rose-bud's fixed windows, with its 5:2
+/// ratio of connection to stream window.
+fn declared_windows(declared: u64) -> (u64, u64) {
+    let span = u128::from(declared) * DECLARED_WINDOW_TIME.as_millis() / 1000;
+    let stream = u64::try_from(span)
+        .unwrap_or(u64::MAX)
+        .clamp(DECLARED_RATE_STREAM_WINDOW, MAX_DECLARED_STREAM_WINDOW);
+    let conn = stream.saturating_mul(DECLARED_RATE_CONN_WINDOW) / DECLARED_RATE_STREAM_WINDOW;
+    (stream, conn)
+}
+
 pub(crate) struct Connector<'a> {
     pub(crate) config: &'a BudConfig,
     pub(crate) egress: &'a Egress,
@@ -147,7 +165,7 @@ impl<'a> Connector<'a> {
         let keep_alive =
             KEEP_ALIVE_MIN + Duration::from_millis(u64::from(random_below(KEEP_ALIVE_RANGE_MS)));
         let (default_stream, default_conn) = if declared > 0 {
-            (DECLARED_RATE_STREAM_WINDOW, DECLARED_RATE_CONN_WINDOW)
+            declared_windows(declared)
         } else {
             (DEFAULT_STREAM_WINDOW, DEFAULT_CONN_WINDOW)
         };
@@ -721,4 +739,24 @@ fn spawn_maintenance(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_windows_scale_with_the_rate() {
+        // Slow declarations keep rose-bud's fixed windows.
+        assert_eq!(
+            declared_windows(MIN_BRUTAL_RATE),
+            (DECLARED_RATE_STREAM_WINDOW, DECLARED_RATE_CONN_WINDOW)
+        );
+        // 40 MB/s holds a second of data, the connection 5/2 of it.
+        assert_eq!(declared_windows(40_000_000), (40_000_000, 100_000_000));
+        // The fastest declaration is capped.
+        let (stream, conn) = declared_windows(MAX_SERVER_DECLARED_RATE);
+        assert_eq!(stream, MAX_DECLARED_STREAM_WINDOW);
+        assert_eq!(conn, MAX_DECLARED_STREAM_WINDOW / 2 * 5);
+    }
 }
