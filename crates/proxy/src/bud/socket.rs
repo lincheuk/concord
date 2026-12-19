@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,43 @@ pub(crate) struct BudUdpSocket {
     epoch: Instant,
     rx_scratch: Mutex<BytesMut>,
     tx_scratch: Mutex<Vec<u8>>,
+    /// Unmasked datagrams of a receive batch that did not fit the caller's slots: a GRO
+    /// batch carries many datagrams in one slot, and each is handed on in a slot of its own.
+    pending: Mutex<VecDeque<Unmasked>>,
+}
+
+struct Unmasked {
+    addr: SocketAddr,
+    dst_ip: Option<IpAddr>,
+    data: Vec<u8>,
+}
+
+/// Moves pending datagrams into the caller's slots; the number filled.
+fn drain(
+    pending: &mut VecDeque<Unmasked>,
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [RecvMeta],
+) -> usize {
+    let mut filled = 0;
+    while filled < bufs.len().min(meta.len()) {
+        let Some(d) = pending.pop_front() else {
+            break;
+        };
+        let (Some(buf), Some(m)) = (bufs.get_mut(filled), meta.get_mut(filled)) else {
+            break;
+        };
+        let Some(dst) = buf.get_mut(..d.data.len()) else {
+            continue;
+        };
+        dst.copy_from_slice(&d.data);
+        m.addr = d.addr;
+        m.len = d.data.len();
+        m.stride = d.data.len();
+        m.ecn = None;
+        m.dst_ip = d.dst_ip;
+        filled += 1;
+    }
+    filled
 }
 
 impl BudUdpSocket {
@@ -74,6 +112,7 @@ impl BudUdpSocket {
             epoch: Instant::now(),
             rx_scratch: Mutex::new(BytesMut::with_capacity(SCRATCH_CAP)),
             tx_scratch: Mutex::new(Vec::with_capacity(SCRATCH_CAP)),
+            pending: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -92,6 +131,7 @@ impl BudUdpSocket {
             epoch: Instant::now(),
             rx_scratch: Mutex::new(BytesMut::new()),
             tx_scratch: Mutex::new(Vec::new()),
+            pending: Mutex::new(VecDeque::new()),
         })
     }
 }
@@ -188,6 +228,13 @@ impl AsyncUdpSocket for BudUdpSocket {
         };
 
         loop {
+            {
+                let mut pending = lock(&self.pending);
+                let filled = drain(&mut pending, bufs, meta);
+                if filled > 0 {
+                    return Poll::Ready(Ok(filled));
+                }
+            }
             let n = match self.inner.poll_recv(cx, bufs, meta) {
                 Poll::Ready(Ok(n)) => n,
                 other => return other,
@@ -195,10 +242,10 @@ impl AsyncUdpSocket for BudUdpSocket {
             if n == 0 {
                 return Poll::Ready(Ok(0));
             }
-            let mut kept = 0usize;
+            let mut pending = lock(&self.pending);
+            let mut rx = lock(&self.rx_scratch);
             for i in 0..n {
-                let (Some(src_meta), Some(src_buf)) = (meta.get(i).copied(), bufs.get_mut(i))
-                else {
+                let (Some(src_meta), Some(src_buf)) = (meta.get(i).copied(), bufs.get(i)) else {
                     continue;
                 };
                 if src_meta.addr.ip().to_canonical() != self.canonical_server.ip().to_canonical()
@@ -207,23 +254,22 @@ impl AsyncUdpSocket for BudUdpSocket {
                     continue;
                 }
                 let src_port = src_meta.addr.port();
-                let mut rx = lock(&self.rx_scratch);
-                let step = src_meta.stride.max(src_meta.len);
-                let mut offset = 0usize;
-                let mut any_in_meta = false;
-                while offset < src_meta.len {
-                    let end = (offset + step).min(src_meta.len);
-                    let Some(chunk) = src_buf.get_mut(offset..end) else {
-                        break;
-                    };
-                    offset = end;
+                let presented = SocketAddr::new(src_meta.addr.ip(), self.canonical_server.port());
+                // Every datagram of a GRO batch, each `stride` bytes but the last.
+                let step = if src_meta.stride == 0 {
+                    src_meta.len
+                } else {
+                    src_meta.stride
+                };
+                let Some(batch) = src_buf.get(..src_meta.len) else {
+                    continue;
+                };
+                for chunk in batch.chunks(step.max(1)) {
                     rx.clear();
                     rx.extend_from_slice(chunk);
                     let Some(shape) = mask.unmask(&mut rx) else {
                         continue;
                     };
-                    let mut presented = src_meta.addr;
-                    presented.set_port(self.canonical_server.port());
                     if let Some(adm) = &self.admission
                         && !adm.passes(shape, &rx, presented)
                     {
@@ -235,34 +281,17 @@ impl AsyncUdpSocket for BudUdpSocket {
                             shared.arrivals.insert(tag, src_port, stamp);
                         });
                     }
-                    if let Some(dst_chunk) = chunk.get_mut(..rx.len()) {
-                        dst_chunk.copy_from_slice(&rx);
-                        any_in_meta = true;
-                        break;
-                    }
+                    pending.push_back(Unmasked {
+                        addr: presented,
+                        dst_ip: src_meta.dst_ip,
+                        data: rx.to_vec(),
+                    });
                 }
-                if !any_in_meta {
-                    continue;
-                }
-                if kept != i {
-                    let len = rx.len();
-                    if let Some(dst_buf) = bufs.get_mut(kept)
-                        && let Some(dst_slice) = dst_buf.get_mut(..len)
-                    {
-                        dst_slice.copy_from_slice(&rx);
-                    }
-                }
-                if let Some(m) = meta.get_mut(kept) {
-                    m.addr = SocketAddr::new(src_meta.addr.ip(), self.canonical_server.port());
-                    m.len = rx.len();
-                    m.stride = rx.len();
-                    m.ecn = None;
-                    m.dst_ip = src_meta.dst_ip;
-                }
-                kept += 1;
             }
-            if kept > 0 {
-                return Poll::Ready(Ok(kept));
+            drop(rx);
+            let filled = drain(&mut pending, bufs, meta);
+            if filled > 0 {
+                return Poll::Ready(Ok(filled));
             }
         }
     }
@@ -280,14 +309,126 @@ impl AsyncUdpSocket for BudUdpSocket {
     }
 
     fn max_receive_segments(&self) -> usize {
-        if self.mask.is_some() {
-            1
-        } else {
-            self.inner.max_receive_segments()
-        }
+        // The inner socket coalesces (UDP GRO) whether or not we mask, and quinn sizes each
+        // receive slot by this count: a one-datagram slot truncates a coalesced batch to its
+        // first datagram. `poll_recv` splits batches, so the masked path takes them whole.
+        self.inner.max_receive_segments()
     }
 
     fn may_fragment(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hands out one coalesced receive, then stays pending.
+    struct GroBatch {
+        from: SocketAddr,
+        batch: Mutex<Option<(Vec<u8>, usize)>>,
+    }
+
+    impl fmt::Debug for GroBatch {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("GroBatch").finish()
+        }
+    }
+
+    #[derive(Debug)]
+    struct Writable;
+
+    impl UdpPoller for Writable {
+        fn poll_writable(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncUdpSocket for GroBatch {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(Writable)
+        }
+
+        fn try_send(&self, _: &Transmit<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let Some((data, stride)) = lock(&self.batch).take() else {
+                return Poll::Pending;
+            };
+            bufs[0][..data.len()].copy_from_slice(&data);
+            meta[0] = RecvMeta {
+                addr: self.from,
+                len: data.len(),
+                stride,
+                ecn: None,
+                dst_ip: None,
+            };
+            Poll::Ready(Ok(1))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.from)
+        }
+    }
+
+    #[test]
+    fn every_datagram_of_a_gro_batch_is_unmasked() {
+        let server: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mask = Mask::new(&[7; 16]);
+        let sizes = [100usize, 100, 100, 60];
+        let mut plain = Vec::new();
+        let mut wire = Vec::new();
+        for (i, &size) in sizes.iter().enumerate() {
+            let mut d: Vec<u8> = (0..size).map(|b| (b * 31 + i) as u8).collect();
+            d[0] = 0x40;
+            plain.push(d.clone());
+            assert!(mask.mask(&mut d));
+            wire.extend_from_slice(&d);
+        }
+        let inner = Arc::new(GroBatch {
+            from: server,
+            batch: Mutex::new(Some((wire, 100))),
+        });
+        let socket = BudUdpSocket {
+            inner,
+            canonical_server: server,
+            ports: PortSet::from_port(server.port()),
+            mask: Some(mask),
+            admission: None,
+            hop: None,
+            hop_shared: None,
+            epoch: Instant::now(),
+            rx_scratch: Mutex::new(BytesMut::new()),
+            tx_scratch: Mutex::new(Vec::new()),
+            pending: Mutex::new(VecDeque::new()),
+        };
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut store = [[0u8; 512]; 3];
+        let mut got = Vec::new();
+        loop {
+            let [a, b, c] = &mut store;
+            let mut bufs = [IoSliceMut::new(a), IoSliceMut::new(b), IoSliceMut::new(c)];
+            let mut meta = [RecvMeta::default(); 3];
+            let n = match socket.poll_recv(&mut cx, &mut bufs, &mut meta) {
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(e)) => panic!("{e}"),
+                Poll::Pending => break,
+            };
+            for (buf, m) in bufs.iter().zip(&meta).take(n) {
+                assert_eq!(m.addr, server);
+                assert_eq!(m.stride, m.len);
+                got.push(buf[..m.len].to_vec());
+            }
+        }
+        assert_eq!(got, plain);
     }
 }
